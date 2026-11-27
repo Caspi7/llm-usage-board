@@ -1,0 +1,20 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <!-- The SDK ships this assembly; use it for offline builds when available. -->
+  <ItemGroup Condition="Exists('$(MSBuildToolsPath)/System.Security.Cryptography.ProtectedData.dll')">
+    <Reference Include="System.Security.Cryptography.ProtectedData">
+      <HintPath>$(MSBuildToolsPath)/System.Security.Cryptography.ProtectedData.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup Condition="!Exists('$(MSBuildToolsPath)/System.Security.Cryptography.ProtectedData.dll')">
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
+
+</Project>
