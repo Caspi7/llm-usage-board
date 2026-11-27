@@ -14,6 +14,7 @@
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
     <FileVersion>1.0.0.0</FileVersion>
     <Product>LLM Usage Board</Product>
+    <UpdateRepository>Caspi7/llm-usage-board</UpdateRepository>
     <ImplicitUsings>disable</ImplicitUsings>
   </PropertyGroup>
 
