@@ -12,6 +12,7 @@ import {
     ActionButton,
     Meter,
     SemanticPill,
+    AppLogo,
 } from "components.slint";
 
 component WidgetIconButton inherits Rectangle {
@@ -308,18 +309,15 @@ export component DesktopWidgetWindow inherits Window {
                     padding-right: 8px;
                     spacing: 5px;
 
-                    // Small app dot
+                    // App Logo (congruent with FI & Antigravity Sync)
                     Rectangle {
-                        width: 8px;
+                        width: 20px;
                         height: parent.height;
 
-                        Rectangle {
+                        AppLogo {
                             x: 0px;
                             y: (parent.height - self.height) / 2;
-                            width: 8px;
-                            height: 8px;
-                            border-radius: 4px;
-                            background: root.is-polling ? Palette.accent : Palette.drive;
+                            size: 20px;
                         }
                     }
 
@@ -509,7 +507,7 @@ export component DesktopWidgetWindow inherits Window {
                     }
 
                     Text {
-                        text: "v1.2.0";
+                        text: "v1.2.1";
                         color: Palette.muted;
                         font-size: 11px;
                         font-family: "Cascadia Mono";
