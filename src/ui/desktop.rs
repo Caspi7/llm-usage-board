@@ -10,10 +10,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
     GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HWND_BOTTOM, IsIconic,
-    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetWindowPos, ShowWindow,
+    IsWindowVisible, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowPos, ShowWindow,
     SystemParametersInfoW, WINDOWPOS, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_WINDOWPOSCHANGING, WNDPROC,
     WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
 };
@@ -42,20 +42,27 @@ pub fn pin_to_desktop_bottom(hwnd_raw: isize) {
             return;
         }
 
-        if !ORIGINAL_PROCS.with(|procs| procs.borrow().contains_key(&hwnd_raw)) {
-            let previous = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, widget_wndproc as *const () as _);
-            if previous == 0 {
-                return;
-            }
-            // A nonzero value returned for GWLP_WNDPROC is passed back through CallWindowProcW.
-            let previous = std::mem::transmute::<isize, WNDPROC>(previous as isize);
-            ORIGINAL_PROCS.with(|procs| procs.borrow_mut().insert(hwnd_raw, previous));
-        }
-
+        // Apply WS_EX_TOOLWINDOW and clear WS_EX_APPWINDOW first so Explorer removes it from Alt+Tab and Taskbar.
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let widget_style = (ex_style | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
         if ex_style != widget_style {
+            let was_visible = IsWindowVisible(hwnd).as_bool();
+            if was_visible {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, widget_style as _);
+            if was_visible {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+
+        if !ORIGINAL_PROCS.with(|procs| procs.borrow().contains_key(&hwnd_raw)) {
+            let previous = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, widget_wndproc as *const () as _);
+            if previous != 0 {
+                // A nonzero value returned for GWLP_WNDPROC is passed back through CallWindowProcW.
+                let previous = std::mem::transmute::<isize, WNDPROC>(previous as isize);
+                ORIGINAL_PROCS.with(|procs| procs.borrow_mut().insert(hwnd_raw, previous));
+            }
         }
 
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
@@ -181,14 +188,14 @@ pub fn is_on_screen(x: i32, y: i32, width: i32, height: i32) -> bool {
         && y < vy + vh - min_visible
 }
 
-/// Initiates native Win32 caption dragging on a frameless widget window and returns its final position.
+/// Initiates native Win32 caption dragging on a frameless widget window.
 pub fn begin_native_drag(hwnd_raw: isize) -> Option<(i32, i32)> {
     let hwnd = HWND(hwnd_raw as *mut _);
     let mut bounds = RECT::default();
     // SAFETY: Win32 validates `hwnd` and `bounds` is writable.
     unsafe {
         let _ = ReleaseCapture();
-        let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+        let _ = PostMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
         GetWindowRect(hwnd, &mut bounds)
             .ok()
             .map(|()| (bounds.left, bounds.top))
@@ -211,6 +218,6 @@ pub fn begin_native_resize(hwnd_raw: isize, edge: i32) {
     // SAFETY: Win32 validates `hwnd`.
     unsafe {
         let _ = ReleaseCapture();
-        let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(hit_test as usize), LPARAM(0));
+        let _ = PostMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(hit_test as usize), LPARAM(0));
     }
 }

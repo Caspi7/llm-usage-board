@@ -43,7 +43,13 @@ impl LocalCodexProvider {
                 snapshot.observed_at = observed_at;
                 snapshot.limits = limits
                     .into_iter()
-                    .filter(|limit| limit.reset_at.is_none_or(|reset| reset > now))
+                    .map(|mut limit| {
+                        if limit.reset_at.is_some_and(|reset| reset <= now) {
+                            limit.remaining = limit.limit;
+                            limit.reset_at = None;
+                        }
+                        limit
+                    })
                     .collect();
             }
             if snapshot.limits.is_empty() {
@@ -226,14 +232,21 @@ fn parse_rollout_line(line: &[u8], fallback_time: DateTime<Utc>) -> Option<Codex
         .filter_map(|name| {
             let window = &windows[name];
             let used = window["used_percent"].as_f64()?.clamp(0.0, 100.0);
-            let mut limit = RateLimitInfo::new(name, "%");
-            limit.limit = Some(100.0);
-            limit.remaining = Some(100.0 - used);
-            limit.reset_at = json_timestamp(&window["resets_at"]);
-            limit.window = window["window_minutes"]
+            let window_secs = window["window_minutes"]
                 .as_u64()
                 .and_then(|minutes| minutes.checked_mul(60))
                 .map(Duration::from_secs);
+            let label = match window["window_minutes"].as_u64() {
+                Some(m) if m <= 360 => "5h Limit",
+                Some(m) if m >= 1440 => "Weekly Limit",
+                _ if name == "primary" => "5h Limit",
+                _ => "Weekly Limit",
+            };
+            let mut limit = RateLimitInfo::new(label, "%");
+            limit.limit = Some(100.0);
+            limit.remaining = Some(100.0 - used);
+            limit.reset_at = json_timestamp(&window["resets_at"]);
+            limit.window = window_secs;
             Some(limit)
         })
         .collect();

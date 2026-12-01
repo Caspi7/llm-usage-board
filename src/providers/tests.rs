@@ -121,8 +121,12 @@ async fn codex_uses_latest_token_count_and_excludes_expired_windows() {
     let snapshot = provider.fetch_usage().await;
     assert_eq!(snapshot.status, UsageStatus::NearLimit);
     assert_eq!(snapshot.observed_at, now);
-    assert_eq!(snapshot.limits.len(), 1);
+    assert_eq!(snapshot.limits.len(), 2);
+    assert_eq!(snapshot.limits[0].name, "5h Limit");
     assert_eq!(snapshot.limits[0].limit, Some(100.0));
     assert_eq!(snapshot.limits[0].remaining, Some(7.5));
     assert_eq!(snapshot.limits[0].window, Some(Duration::from_secs(18_000)));
+    assert_eq!(snapshot.limits[1].name, "Weekly Limit");
+    assert_eq!(snapshot.limits[1].remaining, Some(100.0));
+    assert!(snapshot.limits[1].reset_at.is_none());
 }

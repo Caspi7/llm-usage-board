@@ -665,6 +665,13 @@ pub struct UiBoardRow {
     pub limit_value: f64,
     pub limit_text: String,
     pub used_ratio: f32,
+    pub primary_label: String,
+    pub primary_text: String,
+    pub primary_ratio: f32,
+    pub has_secondary: bool,
+    pub secondary_label: String,
+    pub secondary_text: String,
+    pub secondary_ratio: f32,
     pub burn_rate_value: f64,
     pub burn_rate_text: String,
     pub reset_seconds: i64,
@@ -755,6 +762,53 @@ impl UiBoardRow {
             UsageStatus::Unconfigured => (4, "Not Set".into(), UiTone::Neutral),
         };
 
+        let (primary_label, primary_text, primary_ratio) = if let Some(limit) = primary {
+            let lbl = short_window_label(limit);
+            let reset = format_reset_countdown(limit.reset_at, now);
+            let txt = if reset != "—" {
+                format!("{used_text} / {limit_text} · Reset {reset}")
+            } else {
+                format!("{used_text} / {limit_text}")
+            };
+            (lbl, txt, used_ratio)
+        } else {
+            (
+                "Status".into(),
+                snapshot
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| model_tier.clone()),
+                0.0,
+            )
+        };
+
+        let (has_secondary, secondary_label, secondary_text, secondary_ratio) =
+            if let Some(sec) = snapshot.limits.get(1) {
+                let cap = sec.limit.unwrap_or(0.0);
+                let rem = sec.remaining.unwrap_or(0.0);
+                let used = if cap > 0.0 { (cap - rem).max(0.0) } else { 0.0 };
+                let ratio = if cap > 0.0 {
+                    (used / cap).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let reset = format_reset_countdown(sec.reset_at, now);
+                let u_txt = format_metric(used, &sec.unit);
+                let l_txt = if cap > 0.0 {
+                    format_metric(cap, &sec.unit)
+                } else {
+                    "—".into()
+                };
+                let txt = if reset != "—" {
+                    format!("{u_txt} / {l_txt} · Reset {reset}")
+                } else {
+                    format!("{u_txt} / {l_txt}")
+                };
+                (true, short_window_label(sec), txt, ratio)
+            } else {
+                (false, String::new(), String::new(), 0.0)
+            };
+
         Some(Self {
             provider_id: snapshot.provider_id,
             id: provider_slug(snapshot.provider_id).into(),
@@ -766,6 +820,13 @@ impl UiBoardRow {
             limit_value,
             limit_text,
             used_ratio,
+            primary_label,
+            primary_text,
+            primary_ratio,
+            has_secondary,
+            secondary_label,
+            secondary_text,
+            secondary_ratio,
             burn_rate_value: burn_val,
             burn_rate_text,
             reset_seconds,
@@ -776,6 +837,26 @@ impl UiBoardRow {
             sparkline,
             sparkline_summary: snapshot.message.clone().unwrap_or_default(),
         })
+    }
+}
+
+fn short_window_label(limit: &crate::core::RateLimitInfo) -> String {
+    if let Some(window) = limit.window {
+        let mins = window.as_secs() / 60;
+        if mins <= 360 {
+            return "5h".into();
+        }
+        if mins >= 1440 {
+            return "Weekly".into();
+        }
+    }
+    let lower = limit.name.to_ascii_lowercase();
+    if lower.contains("5h") || lower.contains("primary") {
+        "5h".into()
+    } else if lower.contains("week") || lower.contains("secondary") {
+        "Weekly".into()
+    } else {
+        limit.name.clone()
     }
 }
 
