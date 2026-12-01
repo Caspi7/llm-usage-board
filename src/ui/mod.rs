@@ -765,12 +765,15 @@ impl UiBoardRow {
         let (primary_label, primary_text, primary_ratio) = if let Some(limit) = primary {
             let lbl = short_window_label(limit);
             let reset = format_reset_countdown(limit.reset_at, now);
-            let txt = if reset != "—" {
-                format!("{used_text} / {limit_text} · Reset {reset}")
+            let suffix = format_reset_suffix(&reset);
+            if limit.unit == "%" {
+                let rem = limit.remaining.unwrap_or(0.0).clamp(0.0, 100.0);
+                let txt = format!("{rem:.0}% left{suffix}");
+                (lbl, txt, (rem / 100.0) as f32)
             } else {
-                format!("{used_text} / {limit_text}")
-            };
-            (lbl, txt, used_ratio)
+                let txt = format!("{used_text} / {limit_text}{suffix}");
+                (lbl, txt, used_ratio)
+            }
         } else {
             (
                 "Status".into(),
@@ -786,25 +789,28 @@ impl UiBoardRow {
             if let Some(sec) = snapshot.limits.get(1) {
                 let cap = sec.limit.unwrap_or(0.0);
                 let rem = sec.remaining.unwrap_or(0.0);
-                let used = if cap > 0.0 { (cap - rem).max(0.0) } else { 0.0 };
-                let ratio = if cap > 0.0 {
-                    (used / cap).clamp(0.0, 1.0) as f32
-                } else {
-                    0.0
-                };
                 let reset = format_reset_countdown(sec.reset_at, now);
-                let u_txt = format_metric(used, &sec.unit);
-                let l_txt = if cap > 0.0 {
-                    format_metric(cap, &sec.unit)
+                let suffix = format_reset_suffix(&reset);
+                if sec.unit == "%" {
+                    let rem_pct = rem.clamp(0.0, 100.0);
+                    let txt = format!("{rem_pct:.0}% left{suffix}");
+                    (true, short_window_label(sec), txt, (rem_pct / 100.0) as f32)
                 } else {
-                    "—".into()
-                };
-                let txt = if reset != "—" {
-                    format!("{u_txt} / {l_txt} · Reset {reset}")
-                } else {
-                    format!("{u_txt} / {l_txt}")
-                };
-                (true, short_window_label(sec), txt, ratio)
+                    let used = if cap > 0.0 { (cap - rem).max(0.0) } else { 0.0 };
+                    let ratio = if cap > 0.0 {
+                        (used / cap).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let u_txt = format_metric(used, &sec.unit);
+                    let l_txt = if cap > 0.0 {
+                        format_metric(cap, &sec.unit)
+                    } else {
+                        "—".into()
+                    };
+                    let txt = format!("{u_txt} / {l_txt}{suffix}");
+                    (true, short_window_label(sec), txt, ratio)
+                }
             } else {
                 (false, String::new(), String::new(), 0.0)
             };
@@ -837,6 +843,16 @@ impl UiBoardRow {
             sparkline,
             sparkline_summary: snapshot.message.clone().unwrap_or_default(),
         })
+    }
+}
+
+fn format_reset_suffix(reset: &str) -> String {
+    if reset == "—" || reset == "Reset unknown" {
+        String::new()
+    } else if reset == "Reset due" {
+        " · Ready".into()
+    } else {
+        format!(" · Reset {reset}")
     }
 }
 

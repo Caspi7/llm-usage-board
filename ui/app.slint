@@ -47,7 +47,7 @@ export {
 export { DesktopWidgetWindow } from "widget.slint";
 
 export component MainWindow inherits Window {
-    title: "LLM Usage Board v1.2.7";
+    title: "LLM Usage Board v1.2.8";
     preferred-width: 1360px;
     preferred-height: 800px;
     min-width: 1130px;
@@ -1155,22 +1155,22 @@ export component MainWindow inherits Window {
 
                                                 // Col 2: Used (right-aligned)
                                                 Text {
-                                                    width: 88px;
-                                                    text: row.used-text;
+                                                    width: 112px;
+                                                    text: row.primary-text;
                                                     color: row-rect.is-selected ? #ffffff : Palette.fg;
-                                                    font-size: 12px;
+                                                    font-size: 11.5px;
                                                     font-family: "Cascadia Mono";
                                                     horizontal-alignment: right;
                                                     vertical-alignment: center;
                                                     overflow: elide;
                                                 }
 
-                                                // Col 3: Limit (right-aligned)
+                                                // Col 3: Limit / Secondary (right-aligned)
                                                 Text {
-                                                    width: 88px;
-                                                    text: row.limit-text;
+                                                    width: 118px;
+                                                    text: row.has-secondary ? (row.secondary-label + ": " + row.secondary-text) : row.limit-text;
                                                     color: row-rect.is-selected ? #ffffffdd : Palette.muted;
-                                                    font-size: 12px;
+                                                    font-size: 11.5px;
                                                     font-family: "Cascadia Mono";
                                                     horizontal-alignment: right;
                                                     vertical-alignment: center;
@@ -1272,18 +1272,18 @@ export component MainWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 10px;
                                         Rectangle {
-                                            width: 160px;
+                                            width: 120px;
                                             height: 16px;
                                             Meter {
                                                 x: 0px;
                                                 y: (parent.height - self.height) / 2;
-                                                width: 160px;
-                                                progress: sel.used-ratio;
+                                                width: 120px;
+                                                progress: sel.primary-ratio;
                                                 fill-color: Palette.tone-ink(sel.status-tone);
                                             }
                                         }
                                         Text {
-                                            text: "Used: " + sel.used-text + " / " + sel.limit-text + "  ·  Burn: " + sel.burn-rate-text + "  ·  Reset: " + sel.reset-text;
+                                            text: sel.primary-label + ": " + sel.primary-text + (sel.has-secondary ? ("  |  " + sel.secondary-label + ": " + sel.secondary-text) : "") + "  ·  Burn: " + sel.burn-rate-text;
                                             color: Palette.muted;
                                             font-size: 12px;
                                             font-family: "Cascadia Mono";

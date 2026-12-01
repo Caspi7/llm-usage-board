@@ -2,7 +2,7 @@
 ; Synchronized version with Cargo.toml (1.2.4)
 
 #define MyAppName "LLM Usage Board"
-#define MyAppVersion "1.2.7"
+#define MyAppVersion "1.2.8"
 #define MyAppPublisher "Caspar"
 #define MyAppURL "https://github.com/Caspi7/llm-usage-board"
 #define MyAppExeName "llm-usage-board.exe"
