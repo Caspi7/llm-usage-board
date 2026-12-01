@@ -189,21 +189,6 @@ mod win32_windows {
         unsafe { IsWindow(HWND(hwnd_raw as *mut _)).as_bool() }
     }
 
-    pub fn window_title(hwnd_raw: isize) -> Option<String> {
-        if hwnd_raw == 0 {
-            return None;
-        }
-        let hwnd = HWND(hwnd_raw as *mut _);
-        let mut buf = [0u16; 256];
-        // SAFETY: `hwnd` is passed to Win32 and `buf` is a writable stack buffer.
-        let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
-        if len > 0 {
-            Some(String::from_utf16_lossy(&buf[..len as usize]))
-        } else {
-            None
-        }
-    }
-
     pub fn find_thread_window_by_title(expected_title: &str) -> Option<isize> {
         find_thread_window_matching(|title| title == expected_title)
     }
@@ -2366,15 +2351,11 @@ fn resolve_widget_hwnd(state: &mut AppState) -> Option<isize> {
     if let Some(hwnd) = state.widget_hwnd.filter(|&h| win32_windows::is_valid_hwnd(h)) {
         return Some(hwnd);
     }
-    let found = win32_windows::find_thread_window_by_title("LLM Usage").or_else(|| {
-        ui::find_current_thread_window()
-            .map(|w| w.hwnd.get())
-            .filter(|&h| {
-                Some(h) != state.main_hwnd
-                    && !win32_windows::window_title(h)
-                        .is_some_and(|t| t.starts_with("LLM Usage Board"))
-            })
-    });
+    let found = state
+        .widget
+        .upgrade()
+        .and_then(|w| ui::extract_win32_hwnd(&w.window().window_handle()).ok())
+        .or_else(|| win32_windows::find_thread_window_by_title("LLM Usage"));
     if let Some(hwnd) = found {
         state.widget_hwnd = Some(hwnd);
     }
