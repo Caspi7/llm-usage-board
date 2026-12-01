@@ -172,6 +172,123 @@ mod single_instance {
 
 use single_instance::{MutexAcquire, SingleInstanceMutex};
 
+#[cfg(windows)]
+mod win32_windows {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumThreadWindows, GetWindowTextW, IsIconic, IsWindow, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, ShowWindow,
+    };
+
+    pub fn is_valid_hwnd(hwnd_raw: isize) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        // SAFETY: Win32 validates the window handle.
+        unsafe { IsWindow(HWND(hwnd_raw as *mut _)).as_bool() }
+    }
+
+    pub fn window_title(hwnd_raw: isize) -> Option<String> {
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let mut buf = [0u16; 256];
+        // SAFETY: `hwnd` is passed to Win32 and `buf` is a writable stack buffer.
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        } else {
+            None
+        }
+    }
+
+    pub fn find_thread_window_by_title(expected_title: &str) -> Option<isize> {
+        find_thread_window_matching(|title| title == expected_title)
+    }
+
+    pub fn find_thread_window_by_prefix(prefix: &str) -> Option<isize> {
+        find_thread_window_matching(|title| title.starts_with(prefix))
+    }
+
+    fn find_thread_window_matching(mut predicate: impl FnMut(&str) -> bool) -> Option<isize> {
+        struct Search<'a> {
+            predicate: &'a mut dyn FnMut(&str) -> bool,
+            found: isize,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if hwnd.0.is_null() {
+                return BOOL(1);
+            }
+            // SAFETY: `lparam` points to `Search` on the stack for the duration of `EnumThreadWindows`.
+            let search = unsafe { &mut *(lparam.0 as *mut Search<'_>) };
+            let mut buf = [0u16; 256];
+            // SAFETY: `hwnd` is a valid enumerated handle and `buf` is writable.
+            let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+            if len > 0 {
+                let title = String::from_utf16_lossy(&buf[..len as usize]);
+                if (search.predicate)(&title) {
+                    search.found = hwnd.0 as isize;
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut search = Search {
+            predicate: &mut predicate,
+            found: 0,
+        };
+        // SAFETY: `GetCurrentThreadId` has no preconditions.
+        let tid = unsafe { GetCurrentThreadId() };
+        let lparam = LPARAM((&mut search as *mut Search<'_>) as isize);
+        // SAFETY: `enum_proc` and `lparam` remain valid for the duration of `EnumThreadWindows`.
+        unsafe {
+            let _ = EnumThreadWindows(tid, Some(enum_proc), lparam);
+        }
+        (search.found != 0).then_some(search.found)
+    }
+
+    pub fn bring_to_foreground(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        // SAFETY: Win32 validates `hwnd`.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win32_windows {
+    pub fn is_valid_hwnd(_hwnd_raw: isize) -> bool {
+        false
+    }
+
+    pub fn window_title(_hwnd_raw: isize) -> Option<String> {
+        None
+    }
+
+    pub fn find_thread_window_by_title(_expected_title: &str) -> Option<isize> {
+        None
+    }
+
+    pub fn find_thread_window_by_prefix(_prefix: &str) -> Option<isize> {
+        None
+    }
+
+    pub fn bring_to_foreground(_hwnd_raw: isize) {}
+}
+
 struct AppDirs {
     db_path: PathBuf,
     secrets_dir: PathBuf,
@@ -206,18 +323,24 @@ impl UiModels {
         }
     }
 
-    fn bind(&self, app: &MainWindow) {
+    fn bind(&self, app: &MainWindow, widget: &DesktopWidgetWindow) {
         app.set_local_sidebar_items(ModelRc::from(self.local_sidebar.clone()));
         app.set_cloud_sidebar_items(ModelRc::from(self.cloud_sidebar.clone()));
         app.set_local_providers(ModelRc::from(self.local_providers.clone()));
         app.set_cloud_providers(ModelRc::from(self.cloud_providers.clone()));
         app.set_board_rows(ModelRc::from(self.board_rows.clone()));
         app.set_history_series(ModelRc::from(self.history_series.clone()));
+        widget.set_board_rows(ModelRc::from(self.board_rows.clone()));
     }
 }
 
 struct AppState {
     app: Weak<MainWindow>,
+    widget: Weak<DesktopWidgetWindow>,
+    main_hwnd: Option<isize>,
+    widget_hwnd: Option<isize>,
+    window_pos_dirty: bool,
+    drag_save_timer: Timer,
     models: UiModels,
     tray: Option<TrayController>,
     mutex: SingleInstanceMutex,
@@ -286,31 +409,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build()?,
     );
 
+    let widget = DesktopWidgetWindow::new()?;
     let app = MainWindow::new()?;
     let tray = TrayController::new("LLM Usage Board").ok();
     let tray_available = tray.is_some();
 
     let models = UiModels::new();
-    models.bind(&app);
+    models.bind(&app, &widget);
 
-    let palette = Palette::get(&app);
-    palette.set_system_dark(system_dark);
-    palette.set_mode(to_slint_theme(theme_mode));
+    let slint_theme = to_slint_theme(theme_mode);
+    let widget_palette = Palette::get(&widget);
+    widget_palette.set_system_dark(system_dark);
+    widget_palette.set_mode(slint_theme);
+
+    let app_palette = Palette::get(&app);
+    app_palette.set_system_dark(system_dark);
+    app_palette.set_mode(slint_theme);
 
     app.set_current_version(SharedString::from(env!("CARGO_PKG_VERSION")));
     app.set_latest_version(SharedString::from(env!("CARGO_PKG_VERSION")));
     app.set_history_window_days(1);
+    widget.set_status_text(app.get_status_text());
 
-    if let Some(pos) = settings.window_pos.filter(|p| p.x > -30_000 && p.y > -30_000) {
-        app.window()
-            .set_position(PhysicalPosition::new(pos.x, pos.y));
-    }
+    let (init_x, init_y) = target_widget_position(&settings);
+    widget
+        .window()
+        .set_position(PhysicalPosition::new(init_x, init_y));
 
     let updater = build_updater().ok();
     let auto_update = settings.auto_update;
 
     let state = Rc::new(RefCell::new(AppState {
         app: app.as_weak(),
+        widget: widget.as_weak(),
+        main_hwnd: None,
+        widget_hwnd: None,
+        window_pos_dirty: false,
+        drag_save_timer: Timer::default(),
         models,
         tray,
         mutex,
@@ -362,18 +497,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sync_all_ui(&mut st);
     }
 
-    wire_callbacks(&app, &state, tray_available);
+    wire_callbacks(&app, &state);
+    wire_widget_callbacks(&widget, &state, tray_available);
 
-    app.show()?;
-    let _ = ui::sync_current_thread_window_dwm(theme_mode, system_dark);
+    widget.show()?;
+    pin_and_position_widget(&state);
+
+    Timer::single_shot(Duration::from_millis(50), || {
+        with_app_state(pin_and_position_widget);
+    });
 
     Timer::single_shot(Duration::ZERO, || {
         with_app_state(|state_rc| {
-            let (mode, sys_dark) = {
-                let st = state_rc.borrow();
-                (st.theme_mode, st.system_dark)
-            };
-            let _ = ui::sync_current_thread_window_dwm(mode, sys_dark);
             start_poll_cycle(&mut state_rc.borrow_mut());
         });
     });
@@ -558,7 +693,7 @@ fn build_provider(
     }
 }
 
-fn wire_callbacks(app: &MainWindow, state: &Rc<RefCell<AppState>>, tray_available: bool) {
+fn wire_callbacks(app: &MainWindow, state: &Rc<RefCell<AppState>>) {
     app.on_refresh_all({
         let state = Rc::clone(state);
         move || {
@@ -576,23 +711,7 @@ fn wire_callbacks(app: &MainWindow, state: &Rc<RefCell<AppState>>, tray_availabl
     app.on_theme_changed({
         let state = Rc::clone(state);
         move |slint_mode| {
-            let mode = from_slint_theme(slint_mode);
-            let sys_dark = ui::detect_system_dark_mode();
-            let app_weak = {
-                let mut st = state.borrow_mut();
-                st.theme_mode = mode;
-                st.system_dark = sys_dark;
-                st.settings.theme = mode.as_str().into();
-                let _ = st.storage.save_settings(&st.settings);
-                st.app.clone()
-            };
-            if let Some(win) = app_weak.upgrade() {
-                let palette = Palette::get(&win);
-                palette.set_system_dark(sys_dark);
-                palette.set_mode(to_slint_theme(mode));
-                win.set_status_text(SharedString::from(format!("Theme set to {}", mode.label())));
-            }
-            let _ = ui::sync_current_thread_window_dwm(mode, sys_dark);
+            apply_theme_change(&state, slint_mode);
         }
     });
 
@@ -750,17 +869,101 @@ fn wire_callbacks(app: &MainWindow, state: &Rc<RefCell<AppState>>, tray_availabl
         }
     });
 
-    app.window().on_close_requested({
+    app.window()
+        .on_close_requested(|| CloseRequestResponse::HideWindow);
+}
+
+fn wire_widget_callbacks(
+    widget: &DesktopWidgetWindow,
+    state: &Rc<RefCell<AppState>>,
+    tray_available: bool,
+) {
+    widget.on_drag_delta({
+        let state = Rc::clone(state);
+        move |dx, dy| {
+            handle_widget_drag_delta(&state, dx, dy);
+        }
+    });
+
+    widget.on_refresh_all({
+        let state = Rc::clone(state);
+        move || {
+            start_poll_cycle(&mut state.borrow_mut());
+        }
+    });
+
+    widget.on_theme_changed({
+        let state = Rc::clone(state);
+        move |slint_mode| {
+            apply_theme_change(&state, slint_mode);
+        }
+    });
+
+    widget.on_open_settings({
+        let state = Rc::clone(state);
+        move || {
+            show_main_window(&state, None);
+        }
+    });
+
+    widget.on_open_provider_details({
+        let state = Rc::clone(state);
+        move |id| {
+            handle_provider_selected(&mut state.borrow_mut(), id.as_str(), true);
+            show_main_window(&state, None);
+        }
+    });
+
+    widget.on_open_updates({
+        let state = Rc::clone(state);
+        move || {
+            if let Some(win) = state.borrow().app.upgrade() {
+                win.set_show_update_modal(true);
+            }
+            show_main_window(&state, None);
+        }
+    });
+
+    widget.on_hide_widget({
+        let state = Rc::clone(state);
+        move || {
+            let widget_weak = {
+                let mut st = state.borrow_mut();
+                flush_window_pos_if_dirty(&mut st);
+                st.widget.clone()
+            };
+            if let Some(w) = widget_weak.upgrade() {
+                let _ = w.hide();
+            }
+        }
+    });
+
+    widget.window().on_close_requested({
         let state = Rc::clone(state);
         move || {
             if tray_available {
-                save_window_position(&mut state.borrow_mut());
+                flush_window_pos_if_dirty(&mut state.borrow_mut());
             } else {
                 request_quit(&state);
             }
             CloseRequestResponse::HideWindow
         }
     });
+}
+
+fn apply_theme_change(state: &Rc<RefCell<AppState>>, slint_mode: ThemeMode) {
+    let mode = from_slint_theme(slint_mode);
+    let sys_dark = ui::detect_system_dark_mode();
+    {
+        let mut st = state.borrow_mut();
+        st.theme_mode = mode;
+        st.system_dark = sys_dark;
+        st.settings.theme = mode.as_str().into();
+        let _ = st.storage.save_settings(&st.settings);
+        apply_palette_to_all(&st, mode, sys_dark);
+        set_status_text_all(&st, &format!("Theme set to {}", mode.label()));
+        sync_main_window_dwm(&mut st, mode, sys_dark);
+    }
 }
 
 fn cancel_active_pollers(state: &mut AppState) {
@@ -781,12 +984,12 @@ fn cancel_active_pollers(state: &mut AppState) {
 
 fn cancel_poll_cycle(state: &mut AppState, reason: &str) {
     cancel_active_pollers(state);
+    set_is_polling_all(state, false);
     if let Some(win) = state.app.upgrade() {
-        win.set_is_polling(false);
         win.set_poll_progress(0.0);
         win.set_progress_detail(SharedString::default());
-        win.set_status_text(SharedString::from(reason));
     }
+    set_status_text_all(state, reason);
 }
 
 fn active_provider_configs(state: &AppState) -> Vec<(ProviderId, Option<String>)> {
@@ -812,14 +1015,15 @@ fn start_poll_cycle(state: &mut AppState) {
     let active = active_provider_configs(state);
 
     if active.is_empty() {
+        set_is_polling_all(state, false);
         if let Some(win) = state.app.upgrade() {
-            win.set_is_polling(false);
             win.set_poll_progress(0.0);
             win.set_progress_detail(SharedString::default());
-            win.set_status_text(SharedString::from(
-                "No active providers enabled — configure API keys or enable local CLI detection",
-            ));
         }
+        set_status_text_all(
+            state,
+            "No active providers enabled — configure API keys or enable local CLI detection",
+        );
         return;
     }
 
@@ -845,14 +1049,12 @@ fn start_poll_cycle(state: &mut AppState) {
     state.completed_in_cycle.clear();
     state.is_polling = true;
 
+    set_is_polling_all(state, true);
     if let Some(win) = state.app.upgrade() {
-        win.set_is_polling(true);
         win.set_poll_progress(0.0);
         win.set_progress_detail(SharedString::from(format!("0/{total} · polling…")));
-        win.set_status_text(SharedString::from(format!(
-            "Polling {total} active provider(s)…"
-        )));
     }
+    set_status_text_all(state, &format!("Polling {total} active provider(s)…"));
 
     for provider in spawned {
         let poller = Arc::new(AsyncPoller::new(
@@ -934,18 +1136,16 @@ fn handle_polled_snapshot(
         let progress = (done as f32 / total as f32).clamp(0.0, 1.0);
         if done >= total {
             state.is_polling = false;
+            set_is_polling_all(state, false);
             if let Some(win) = state.app.upgrade() {
-                win.set_is_polling(false);
                 win.set_poll_progress(1.0);
                 win.set_progress_detail(SharedString::default());
-                win.set_status_text(SharedString::from(format!(
-                    "Synced {total} active provider(s)"
-                )));
                 win.set_last_sync_text(SharedString::from(format!(
                     "Last sync: {}",
                     Local::now().format("%H:%M:%S")
                 )));
             }
+            set_status_text_all(state, &format!("Synced {total} active provider(s)"));
         } else if let Some(win) = state.app.upgrade() {
             win.set_poll_progress(progress);
             win.set_progress_detail(SharedString::from(format!("{done}/{total} · polling…")));
@@ -1466,22 +1666,20 @@ fn handle_export_history_csv(state: &AppState) {
     );
     let path = export_dir.join(file_name);
     let row_count = rows.len();
-    let app_weak = state.app.clone();
 
     state.runtime.spawn(async move {
         let result = tokio::fs::write(&path, csv.as_bytes()).await;
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(win) = app_weak.upgrade() {
+            with_app_state(|state_rc| {
+                let st = state_rc.borrow();
                 match result {
-                    Ok(()) => win.set_status_text(SharedString::from(format!(
-                        "Exported {row_count} history rows to {}",
-                        path.display()
-                    ))),
-                    Err(err) => win.set_status_text(SharedString::from(format!(
-                        "CSV export failed: {err}"
-                    ))),
+                    Ok(()) => set_status_text_all(
+                        &st,
+                        &format!("Exported {row_count} history rows to {}", path.display()),
+                    ),
+                    Err(err) => set_status_text_all(&st, &format!("CSV export failed: {err}")),
                 }
-            }
+            });
         });
     });
 }
@@ -1526,51 +1724,53 @@ fn trigger_update_check(state: &mut AppState, manual: bool) {
                     return;
                 }
                 st.update_checking = false;
-                let Some(win) = st.app.upgrade() else {
-                    return;
-                };
+                let win_opt = st.app.upgrade();
                 match result {
                     Ok(Some(release)) => {
                         let tag = release.tag_name().to_owned();
                         let clean_ver = tag.trim_start_matches('v').to_owned();
                         st.pending_release = Some(Arc::new(release));
-                        win.set_update_available(true);
-                        win.set_latest_version(SharedString::from(&clean_ver));
-                        win.set_update_sha256(SharedString::from(format!(
-                            "SHA-256 will be verified against GitHub Release {tag} during download"
-                        )));
-                        win.set_release_notes(SharedString::from(format!(
-                            "LLM Usage Board {tag} is ready to install.\n\n\
-                            • Current installed version: v{}\n\
-                            • Target release: {tag}\n\
-                            • Security: Installer payload and SHA-256 checksum are verified before handoff\n\
-                            • Manual releases page: {fallback_url}",
-                            env!("CARGO_PKG_VERSION")
-                        )));
-                        win.set_status_text(SharedString::from(format!(
-                            "Update v{clean_ver} is available"
-                        )));
+                        set_update_available_all(&st, true);
+                        if let Some(win) = win_opt {
+                            win.set_latest_version(SharedString::from(&clean_ver));
+                            win.set_update_sha256(SharedString::from(format!(
+                                "SHA-256 will be verified against GitHub Release {tag} during download"
+                            )));
+                            win.set_release_notes(SharedString::from(format!(
+                                "LLM Usage Board {tag} is ready to install.\n\n\
+                                • Current installed version: v{}\n\
+                                • Target release: {tag}\n\
+                                • Security: Installer payload and SHA-256 checksum are verified before handoff\n\
+                                • Manual releases page: {fallback_url}",
+                                env!("CARGO_PKG_VERSION")
+                            )));
+                        }
+                        set_status_text_all(&st, &format!("Update v{clean_ver} is available"));
                     }
                     Ok(None) => {
                         st.pending_release = None;
-                        win.set_update_available(false);
-                        win.set_latest_version(SharedString::from(env!("CARGO_PKG_VERSION")));
-                        if manual {
-                            win.set_update_sha256(SharedString::from(
-                                "No newer release found — you are running the latest version",
-                            ));
+                        set_update_available_all(&st, false);
+                        if let Some(win) = win_opt {
+                            win.set_latest_version(SharedString::from(env!("CARGO_PKG_VERSION")));
+                            if manual {
+                                win.set_update_sha256(SharedString::from(
+                                    "No newer release found — you are running the latest version",
+                                ));
+                            }
                         }
                     }
                     Err(err) => {
                         if manual {
-                            win.set_update_available(false);
-                            win.set_update_sha256(SharedString::from(format!(
-                                "Update check failed: {err}"
-                            )));
-                            win.set_release_notes(SharedString::from(format!(
-                                "Unable to reach GitHub Releases automatically ({err}).\n\n\
-                                Manual downloads remain available at:\n{fallback_url}"
-                            )));
+                            set_update_available_all(&st, false);
+                            if let Some(win) = win_opt {
+                                win.set_update_sha256(SharedString::from(format!(
+                                    "Update check failed: {err}"
+                                )));
+                                win.set_release_notes(SharedString::from(format!(
+                                    "Unable to reach GitHub Releases automatically ({err}).\n\n\
+                                    Manual downloads remain available at:\n{fallback_url}"
+                                )));
+                            }
                         }
                     }
                 }
@@ -1607,8 +1807,8 @@ fn trigger_update_install(state: &mut AppState) {
         win.set_update_sha256(SharedString::from(
             "Downloading installer and verifying SHA-256…",
         ));
-        win.set_status_text(SharedString::from("Downloading verified update…"));
     }
+    set_status_text_all(state, "Downloading verified update…");
 
     state.runtime.spawn(async move {
         let mut last_emit = Instant::now() - Duration::from_secs(1);
@@ -1682,11 +1882,14 @@ fn complete_update_handoff(
                             "Installer handoff failed: {}",
                             err.reason
                         )));
-                        win.set_status_text(SharedString::from(format!(
+                    }
+                    set_status_text_all(
+                        &st,
+                        &format!(
                             "Update launch failed — download manually from {}",
                             err.fallback_url
-                        )));
-                    }
+                        ),
+                    );
                 }
             }
         }
@@ -1697,10 +1900,8 @@ fn complete_update_handoff(
                 win.set_update_downloading(false);
                 win.set_poll_progress(0.0);
                 win.set_update_sha256(SharedString::from(format!("Download failed: {err}")));
-                win.set_status_text(SharedString::from(format!(
-                    "Update failed: {err} — {fallback_url}"
-                )));
             }
+            set_status_text_all(&st, &format!("Update failed: {err} — {fallback_url}"));
         }
     }
 }
@@ -2055,13 +2256,219 @@ fn sync_vec_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, items: Ve
     }
 }
 
-fn set_status_strip(state: &AppState, text: &str, detail: Option<&str>) {
+fn set_status_text_all(state: &AppState, text: &str) {
+    let shared = SharedString::from(text);
     if let Some(win) = state.app.upgrade() {
-        win.set_status_text(SharedString::from(text));
-        if let Some(d) = detail {
-            win.set_progress_detail(SharedString::from(d));
+        win.set_status_text(shared.clone());
+    }
+    if let Some(widget) = state.widget.upgrade() {
+        widget.set_status_text(shared);
+    }
+}
+
+fn set_is_polling_all(state: &AppState, polling: bool) {
+    if let Some(win) = state.app.upgrade() {
+        win.set_is_polling(polling);
+    }
+    if let Some(widget) = state.widget.upgrade() {
+        widget.set_is_polling(polling);
+    }
+}
+
+fn set_update_available_all(state: &AppState, available: bool) {
+    if let Some(win) = state.app.upgrade() {
+        win.set_update_available(available);
+    }
+    if let Some(widget) = state.widget.upgrade() {
+        widget.set_update_available(available);
+    }
+}
+
+fn apply_palette_to_all(state: &AppState, mode: UiThemeMode, system_dark: bool) {
+    let slint_mode = to_slint_theme(mode);
+    if let Some(win) = state.app.upgrade() {
+        let palette = Palette::get(&win);
+        palette.set_system_dark(system_dark);
+        palette.set_mode(slint_mode);
+    }
+    if let Some(widget) = state.widget.upgrade() {
+        let palette = Palette::get(&widget);
+        palette.set_system_dark(system_dark);
+        palette.set_mode(slint_mode);
+    }
+}
+
+fn set_status_strip(state: &AppState, text: &str, detail: Option<&str>) {
+    set_status_text_all(state, text);
+    if let Some(d) = detail
+        && let Some(win) = state.app.upgrade()
+    {
+        win.set_progress_detail(SharedString::from(d));
+    }
+}
+
+fn target_widget_position(settings: &AppSettings) -> (i32, i32) {
+    if let Some(pos) = settings.window_pos.filter(|p| p.x > -30_000 && p.y > -30_000) {
+        return (pos.x, pos.y);
+    }
+    #[cfg(windows)]
+    {
+        ui::desktop::default_widget_position(360, 420)
+    }
+    #[cfg(not(windows))]
+    {
+        (20, 20)
+    }
+}
+
+#[cfg(windows)]
+fn resolve_widget_hwnd(state: &mut AppState) -> Option<isize> {
+    if let Some(hwnd) = state.widget_hwnd.filter(|&h| win32_windows::is_valid_hwnd(h)) {
+        return Some(hwnd);
+    }
+    let found = win32_windows::find_thread_window_by_title("LLM Usage").or_else(|| {
+        ui::find_current_thread_window()
+            .map(|w| w.hwnd.get())
+            .filter(|&h| {
+                Some(h) != state.main_hwnd
+                    && !win32_windows::window_title(h)
+                        .is_some_and(|t| t.starts_with("LLM Usage Board"))
+            })
+    });
+    if let Some(hwnd) = found {
+        state.widget_hwnd = Some(hwnd);
+    }
+    found
+}
+
+#[cfg(not(windows))]
+fn resolve_widget_hwnd(_state: &mut AppState) -> Option<isize> {
+    None
+}
+
+#[cfg(windows)]
+fn resolve_main_hwnd(state: &mut AppState) -> Option<isize> {
+    if let Some(hwnd) = state.main_hwnd.filter(|&h| win32_windows::is_valid_hwnd(h)) {
+        return Some(hwnd);
+    }
+    let expected = format!("LLM Usage Board v{}", env!("CARGO_PKG_VERSION"));
+    let found = win32_windows::find_thread_window_by_title(&expected)
+        .or_else(|| win32_windows::find_thread_window_by_prefix("LLM Usage Board"));
+    if let Some(hwnd) = found {
+        state.main_hwnd = Some(hwnd);
+    }
+    found
+}
+
+#[cfg(not(windows))]
+fn resolve_main_hwnd(_state: &mut AppState) -> Option<isize> {
+    None
+}
+
+fn sync_main_window_dwm(state: &mut AppState, mode: UiThemeMode, system_dark: bool) {
+    if let Some(hwnd) = resolve_main_hwnd(state) {
+        let _ = ui::apply_dwm_theme_hwnd(hwnd, mode, system_dark);
+    }
+}
+
+fn pin_and_position_widget(state_rc: &Rc<RefCell<AppState>>) {
+    #[cfg(windows)]
+    {
+        let (hwnd_opt, target_x, target_y) = {
+            let mut st = state_rc.borrow_mut();
+            let hwnd = resolve_widget_hwnd(&mut st);
+            let (x, y) = target_widget_position(&st.settings);
+            (hwnd, x, y)
+        };
+        if let Some(hwnd) = hwnd_opt {
+            ui::desktop::pin_to_desktop_bottom(hwnd);
+            let _ = ui::desktop::set_window_position(hwnd, target_x, target_y);
         }
     }
+    #[cfg(not(windows))]
+    {
+        let _ = state_rc;
+    }
+}
+
+fn handle_widget_drag_delta(state_rc: &Rc<RefCell<AppState>>, dx: f32, dy: f32) {
+    let (scale, hwnd_opt) = {
+        let mut st = state_rc.borrow_mut();
+        let scale = st
+            .widget
+            .upgrade()
+            .map_or(1.0, |w| w.window().scale_factor().max(1.0));
+        let hwnd = resolve_widget_hwnd(&mut st);
+        (scale, hwnd)
+    };
+    let move_dx = (dx * scale).round() as i32;
+    let move_dy = (dy * scale).round() as i32;
+    if move_dx == 0 && move_dy == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd_opt {
+        let (x, y) = ui::desktop::move_window_by(hwnd, move_dx, move_dy);
+        if x > -30_000 && y > -30_000 {
+            let mut st = state_rc.borrow_mut();
+            st.settings.window_pos = Some(WindowPosition { x, y });
+            st.window_pos_dirty = true;
+            schedule_window_pos_save(&mut st);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd_opt;
+}
+
+fn schedule_window_pos_save(state: &mut AppState) {
+    state.drag_save_timer.stop();
+    state
+        .drag_save_timer
+        .start(TimerMode::SingleShot, Duration::from_millis(350), || {
+            with_app_state(|state_rc| {
+                flush_window_pos_if_dirty(&mut state_rc.borrow_mut());
+            });
+        });
+}
+
+fn flush_window_pos_if_dirty(state: &mut AppState) {
+    if state.window_pos_dirty {
+        let _ = state.storage.save_settings(&state.settings);
+        state.window_pos_dirty = false;
+    }
+}
+
+fn show_main_window(state_rc: &Rc<RefCell<AppState>>, target_tab: Option<ActiveTab>) {
+    let (app_weak, mode, sys_dark) = {
+        let st = state_rc.borrow();
+        (st.app.clone(), st.theme_mode, st.system_dark)
+    };
+    if let Some(win) = app_weak.upgrade() {
+        if let Some(tab) = target_tab {
+            win.set_active_tab(tab);
+        }
+        let palette = Palette::get(&win);
+        palette.set_system_dark(sys_dark);
+        palette.set_mode(to_slint_theme(mode));
+        let _ = win.show();
+    }
+    {
+        let mut st = state_rc.borrow_mut();
+        if let Some(hwnd) = resolve_main_hwnd(&mut st) {
+            win32_windows::bring_to_foreground(hwnd);
+            let _ = ui::apply_dwm_theme_hwnd(hwnd, mode, sys_dark);
+        }
+    }
+    Timer::single_shot(Duration::ZERO, || {
+        with_app_state(|inner| {
+            let mut st = inner.borrow_mut();
+            let (m, sd) = (st.theme_mode, st.system_dark);
+            if let Some(hwnd) = resolve_main_hwnd(&mut st) {
+                win32_windows::bring_to_foreground(hwnd);
+                let _ = ui::apply_dwm_theme_hwnd(hwnd, m, sd);
+            }
+        });
+    });
 }
 
 fn drain_tray_events() {
@@ -2077,8 +2484,10 @@ fn drain_tray_events() {
 
     for cmd in commands {
         match cmd {
-            TrayCommand::ShowWindow => restore_window_from_tray(None),
-            TrayCommand::OpenProviders => restore_window_from_tray(Some(ActiveTab::Providers)),
+            TrayCommand::ShowWindow => restore_widget_from_tray(),
+            TrayCommand::OpenProviders => {
+                with_app_state(|state_rc| show_main_window(state_rc, Some(ActiveTab::Providers)));
+            }
             TrayCommand::RefreshAll => {
                 with_app_state(|state_rc| start_poll_cycle(&mut state_rc.borrow_mut()));
             }
@@ -2104,80 +2513,70 @@ fn schedule_system_theme_check() {
             }
             let _ = slint::invoke_from_event_loop(move || {
                 with_app_state(|inner| {
-                    let (mode, app_weak) = {
-                        let mut st = inner.borrow_mut();
-                        st.system_dark = detected;
-                        (st.theme_mode, st.app.clone())
-                    };
-                    if let Some(win) = app_weak.upgrade() {
-                        Palette::get(&win).set_system_dark(detected);
-                    }
-                    let _ = ui::sync_current_thread_window_dwm(mode, detected);
+                    let mut st = inner.borrow_mut();
+                    st.system_dark = detected;
+                    let mode = st.theme_mode;
+                    apply_palette_to_all(&st, mode, detected);
+                    sync_main_window_dwm(&mut st, mode, detected);
                 });
             });
         });
     });
 }
 
-fn restore_window_from_tray(target_tab: Option<ActiveTab>) {
-    let info = with_app_state(|state_rc| {
-        let st = state_rc.borrow();
-        (st.app.clone(), st.theme_mode, st.system_dark)
-    });
-    let Some((app_weak, mode, sys_dark)) = info else {
-        return;
-    };
-    if let Some(win) = app_weak.upgrade() {
-        if let Some(tab) = target_tab {
-            win.set_active_tab(tab);
+fn restore_widget_from_tray() {
+    with_app_state(|state_rc| {
+        let (widget_weak, mode, sys_dark) = {
+            let st = state_rc.borrow();
+            (st.widget.clone(), st.theme_mode, st.system_dark)
+        };
+        if let Some(widget) = widget_weak.upgrade() {
+            let palette = Palette::get(&widget);
+            palette.set_system_dark(sys_dark);
+            palette.set_mode(to_slint_theme(mode));
+            let _ = widget.show();
         }
-        let _ = win.show();
-    }
-    let _ = ui::show_current_thread_window();
-    let _ = ui::sync_current_thread_window_dwm(mode, sys_dark);
+        pin_and_position_widget(state_rc);
+        Timer::single_shot(Duration::ZERO, || {
+            with_app_state(|inner| {
+                #[cfg(windows)]
+                if let Some(hwnd) = resolve_widget_hwnd(&mut inner.borrow_mut()) {
+                    ui::desktop::pin_to_desktop_bottom(hwnd);
+                }
+            });
+        });
+    });
 }
 
 fn minimize_window_to_tray(state: &mut AppState) {
-    save_window_position(state);
-    let app_weak = state.app.clone();
-    let has_tray = state.tray.is_some();
-    if let Some(win) = app_weak.upgrade() {
-        if has_tray {
-            let _ = win.hide();
-        } else {
-            let _ = ui::hide_current_thread_window();
-        }
-    }
-}
-
-fn save_window_position(state: &mut AppState) {
-    let Some(win) = state.app.upgrade() else {
-        return;
-    };
-    let pos = win.window().position();
-    if pos.x > -30_000 && pos.y > -30_000 {
-        state.settings.window_pos = Some(WindowPosition { x: pos.x, y: pos.y });
-        let _ = state.storage.save_settings(&state.settings);
+    flush_window_pos_if_dirty(state);
+    if let Some(win) = state.app.upgrade() {
+        let _ = win.hide();
     }
 }
 
 fn request_quit(state_rc: &Rc<RefCell<AppState>>) {
-    let app_weak = {
+    let (app_weak, widget_weak) = {
         let mut st = state_rc.borrow_mut();
+        st.drag_save_timer.stop();
         cancel_active_pollers(&mut st);
-        save_window_position(&mut st);
-        st.app.clone()
+        flush_window_pos_if_dirty(&mut st);
+        (st.app.clone(), st.widget.clone())
     };
     if let Some(win) = app_weak.upgrade() {
         let _ = win.hide();
+    }
+    if let Some(widget) = widget_weak.upgrade() {
+        let _ = widget.hide();
     }
     let _ = slint::quit_event_loop();
 }
 
 fn shutdown_cleanup(state_rc: &Rc<RefCell<AppState>>) {
     let mut st = state_rc.borrow_mut();
+    st.drag_save_timer.stop();
     cancel_active_pollers(&mut st);
-    save_window_position(&mut st);
+    flush_window_pos_if_dirty(&mut st);
     let _ = st.storage.maintenance(32);
 }
 

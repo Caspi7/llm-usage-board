@@ -1,0 +1,522 @@
+import { Palette as WidgetPalette, ScrollView } from "std-widgets.slint";
+import {
+    ThemeMode,
+    Tone,
+    ProviderKind,
+    UsageBoardRow,
+    Palette,
+} from "tokens.slint";
+import {
+    IconGlyph,
+    FluentIcon,
+    ActionButton,
+    Meter,
+    SemanticPill,
+} from "components.slint";
+
+component WidgetIconButton inherits Rectangle {
+    in property <IconGlyph> glyph: IconGlyph.Refresh;
+    in property <string> custom-path: "";
+    in property <color> ink: Palette.fg;
+    in property <bool> enabled: true;
+    in property <string> label: "";
+
+    callback clicked();
+
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    border-width: 1px;
+    background:
+        !root.enabled ? transparent :
+        ta.pressed ? Palette.surface-pressed :
+        (ta.has-hover ? Palette.surface-hover : transparent);
+    border-color:
+        !root.enabled ? transparent :
+        fs.has-focus ? Palette.accent :
+        (ta.has-hover ? Palette.border : transparent);
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == " " || event.text == "\n" || event.text == Key.Return)) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+    }
+
+    if root.custom-path == "" : FluentIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        size: 13px;
+        glyph: root.glyph;
+        ink: root.enabled ? root.ink : Palette.disabled-fg;
+    }
+
+    if root.custom-path != "" : Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 13px;
+        height: 13px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.custom-path;
+        fill: transparent;
+        stroke: root.enabled ? root.ink : Palette.disabled-fg;
+        stroke-width: 1.4px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+}
+
+component WidgetProviderCard inherits Rectangle {
+    in property <UsageBoardRow> item;
+
+    callback clicked();
+
+    private property <Tone> resolved-tone:
+        item.status-tone != Tone.Neutral ? item.status-tone :
+        item.status-text == "Online" ? Tone.Success :
+        item.status-text == "Near Limit" ? Tone.Warning :
+        (item.status-text == "Rate Limited" || item.status-text == "Error") ? Tone.Danger :
+        Tone.Neutral;
+
+    background:
+        card-ta.pressed ? Palette.surface-pressed :
+        (card-ta.has-hover ? Palette.surface-hover : Palette.surface);
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: card-ta.has-hover ? Palette.border-strong : Palette.border;
+
+    accessible-role: button;
+    accessible-label: item.provider + " " + item.status-text;
+
+    card-ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 5px;
+
+        // Row 1: Provider name + Local/API origin tag + Status SemanticPill
+        HorizontalLayout {
+            height: 22px;
+            spacing: 6px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: item.provider;
+                color: Palette.fg;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle {
+                width: origin-tag.preferred-width;
+                height: parent.height;
+
+                origin-tag := Rectangle {
+                    x: 0px;
+                    y: (parent.height - self.height) / 2;
+                    width: origin-txt.preferred-width + 10px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: item.kind == ProviderKind.LocalCli ? Palette.drive-bg : Palette.imported-bg;
+
+                    origin-txt := Text {
+                        x: 5px;
+                        y: 0px;
+                        height: parent.height;
+                        text: item.kind == ProviderKind.LocalCli ? "Local" : "API";
+                        color: item.kind == ProviderKind.LocalCli ? Palette.drive : Palette.imported;
+                        font-size: 10.5px;
+                        font-weight: 650;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            SemanticPill {
+                text: item.status-text;
+                tone: root.resolved-tone;
+                dot: true;
+            }
+        }
+
+        // Row 2: 5px Meter + right-aligned used / limit text
+        HorizontalLayout {
+            height: 16px;
+            spacing: 8px;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                height: parent.height;
+
+                Meter {
+                    x: 0px;
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width;
+                    progress: item.used-ratio;
+                    fill-color: Palette.tone-ink(root.resolved-tone == Tone.Neutral ? Tone.Accent : root.resolved-tone);
+                }
+            }
+
+            Text {
+                text: item.used-text + " / " + item.limit-text;
+                color: Palette.fg;
+                font-size: 11.5px;
+                font-family: "Cascadia Mono";
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // Row 3: Burn/h + Reset countdown in muted 11.5px text
+        HorizontalLayout {
+            height: 16px;
+            spacing: 8px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: "Burn: " + item.burn-rate-text;
+                color: Palette.muted;
+                font-size: 11.5px;
+                font-family: "Cascadia Mono";
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                text: "Reset: " + item.reset-text;
+                color: Palette.muted;
+                font-size: 11.5px;
+                font-family: "Cascadia Mono";
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component DesktopWidgetWindow inherits Window {
+    title: "LLM Usage";
+    no-frame: true;
+    always-on-top: false;
+    background: transparent;
+    default-font-family: "Segoe UI Variable Text";
+    width: 360px;
+    min-height: 150px;
+    max-height: 540px;
+    preferred-height: max(150px, min(540px, root.board-rows.length == 0 ? 170px : (76px + root.board-rows.length * 86px)));
+
+    // Models & state bound by Rust
+    in-out property <[UsageBoardRow]> board-rows: [];
+    in-out property <bool> update-available: false;
+    in-out property <bool> is-polling: false;
+    in-out property <string> status-text: "Ready";
+
+    // Callbacks wired by Rust
+    callback drag-delta(length, length);
+    callback refresh-all();
+    callback theme-changed(ThemeMode);
+    callback open-settings();
+    callback hide-widget();
+    callback open-provider-details(string);
+    callback open-updates();
+
+    init => {
+        WidgetPalette.color-scheme = Palette.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    function cycle-theme() {
+        if (Palette.mode == ThemeMode.System) {
+            Palette.mode = ThemeMode.Light;
+        } else if (Palette.mode == ThemeMode.Light) {
+            Palette.mode = ThemeMode.Dark;
+        } else if (Palette.mode == ThemeMode.Dark) {
+            Palette.mode = ThemeMode.DarkBlue;
+        } else {
+            Palette.mode = ThemeMode.System;
+        }
+        root.theme-changed(Palette.mode);
+    }
+
+    // Outer rounded desktop widget card
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Palette.border-strong;
+        background: Palette.bg;
+        clip: true;
+
+        VerticalLayout {
+            spacing: 0px;
+
+            // =================================================================
+            // DRAGGABLE HEADER (36px)
+            // =================================================================
+            Rectangle {
+                height: 36px;
+                background: Palette.header-bg;
+
+                // 1px bottom divider
+                Rectangle {
+                    x: 0px;
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Palette.border;
+                }
+
+                // Drag surface underneath interactive controls
+                drag-ta := TouchArea {
+                    width: parent.width;
+                    height: parent.height;
+                    mouse-cursor: MouseCursor.move;
+                    moved => {
+                        if (self.pressed) {
+                            root.drag-delta(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 8px;
+                    spacing: 5px;
+
+                    // Small app dot
+                    Rectangle {
+                        width: 8px;
+                        height: parent.height;
+
+                        Rectangle {
+                            x: 0px;
+                            y: (parent.height - self.height) / 2;
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: root.is-polling ? Palette.accent : Palette.drive;
+                        }
+                    }
+
+                    Text {
+                        text: "LLM Usage";
+                        color: Palette.fg;
+                        font-size: 12.5px;
+                        font-weight: 650;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        width: live-pill.preferred-width;
+                        height: parent.height;
+
+                        live-pill := SemanticPill {
+                            x: 0px;
+                            y: (parent.height - self.height) / 2;
+                            text: root.board-rows.length + " live";
+                            tone: root.board-rows.length > 0 ? Tone.Success : Tone.Neutral;
+                            dot: root.board-rows.length > 0;
+                        }
+                    }
+
+                    if root.update-available : Rectangle {
+                        width: upd-pill.preferred-width;
+                        height: parent.height;
+
+                        upd-pill := SemanticPill {
+                            x: 0px;
+                            y: (parent.height - self.height) / 2;
+                            text: "Update";
+                            tone: Tone.Success;
+                            border-width: upd-ta.has-hover ? 1px : 0px;
+                            border-color: Palette.success;
+
+                            upd-ta := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.open-updates(); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        background: transparent;
+                    }
+
+                    // Header utility buttons
+                    HorizontalLayout {
+                        spacing: 3px;
+
+                        Rectangle {
+                            width: 24px;
+                            height: parent.height;
+                            WidgetIconButton {
+                                x: 0px;
+                                y: (parent.height - self.height) / 2;
+                                glyph: IconGlyph.Refresh;
+                                ink: Palette.fg;
+                                enabled: !root.is-polling;
+                                label: "Refresh";
+                                clicked => { root.refresh-all(); }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 24px;
+                            height: parent.height;
+                            WidgetIconButton {
+                                x: 0px;
+                                y: (parent.height - self.height) / 2;
+                                glyph: IconGlyph.Theme;
+                                ink: Palette.folder;
+                                label: "Cycle Theme";
+                                clicked => { root.cycle-theme(); }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 24px;
+                            height: parent.height;
+                            WidgetIconButton {
+                                x: 0px;
+                                y: (parent.height - self.height) / 2;
+                                custom-path: "M6.7 3.6 L7.0 2.0 H9.0 L9.3 3.6 L10.3 3.9 L11.5 3.1 L12.9 4.5 L12.1 5.7 L12.4 6.7 L14.0 7.0 V9.0 L12.4 9.3 L12.1 10.3 L12.9 11.5 L11.5 12.9 L10.3 12.1 L9.3 12.4 L9.0 14.0 H7.0 L6.7 12.4 L5.7 12.1 L4.5 12.9 L3.1 11.5 L3.9 10.3 L3.6 9.3 L2.0 9.0 V7.0 L3.6 6.7 L3.9 5.7 L3.1 4.5 L4.5 3.1 L5.7 3.9 Z M10.0 8 A2.0 2.0 0 1 1 6.0 8 A2.0 2.0 0 1 1 10.0 8";
+                                ink: Palette.muted;
+                                label: "Open Settings";
+                                clicked => { root.open-settings(); }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 24px;
+                            height: parent.height;
+                            WidgetIconButton {
+                                x: 0px;
+                                y: (parent.height - self.height) / 2;
+                                custom-path: "M3.5 8 H12.5";
+                                ink: Palette.muted;
+                                label: "Hide Widget";
+                                clicked => { root.hide-widget(); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =================================================================
+            // COMPACT BODY (ScrollView)
+            // =================================================================
+            body-scroll := ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, body-content.preferred-height);
+
+                body-content := VerticalLayout {
+                    width: body-scroll.visible-width;
+                    padding: 8px;
+                    spacing: 6px;
+
+                    if root.board-rows.length == 0 : Rectangle {
+                        background: Palette.surface;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Palette.border;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            alignment: center;
+
+                            Text {
+                                text: "No LLMs connected yet";
+                                color: Palette.fg;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+
+                            HorizontalLayout {
+                                alignment: center;
+                                ActionButton {
+                                    control-height: 28px;
+                                    label: "Open Settings";
+                                    primary: true;
+                                    clicked => { root.open-settings(); }
+                                }
+                            }
+                        }
+                    }
+
+                    for row in root.board-rows : WidgetProviderCard {
+                        item: row;
+                        clicked => { root.open-provider-details(row.id); }
+                    }
+                }
+            }
+
+            // =================================================================
+            // FOOTER STRIP (24px)
+            // =================================================================
+            Rectangle {
+                height: 24px;
+                background: Palette.header-bg;
+
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Palette.border;
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status-text;
+                        color: Palette.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: "v1.2.0";
+                        color: Palette.muted;
+                        font-size: 11px;
+                        font-family: "Cascadia Mono";
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

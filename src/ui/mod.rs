@@ -1,5 +1,8 @@
 //! Slint UI state models, Windows DWM titlebar theme sync, and system tray controller.
 
+#[cfg(windows)]
+pub mod desktop;
+
 use std::fmt;
 
 use chrono::{DateTime, Utc};
