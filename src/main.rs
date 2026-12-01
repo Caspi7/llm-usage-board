@@ -543,10 +543,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(state);
 
     if let Ok(rt) = Arc::try_unwrap(runtime) {
-        rt.shutdown_timeout(Duration::from_millis(250));
+        rt.shutdown_timeout(Duration::from_millis(150));
     }
 
-    Ok(())
+    std::process::exit(0);
 }
 
 fn resolve_app_dirs() -> io::Result<AppDirs> {
@@ -2522,6 +2522,16 @@ fn drain_tray_events() {
     })
     .unwrap_or_default();
 
+    #[cfg(windows)]
+    if let Some((x, y)) = ui::desktop::take_last_moved_pos() {
+        with_app_state(|state_rc| {
+            let mut st = state_rc.borrow_mut();
+            st.settings.window_pos = Some(WindowPosition { x, y });
+            st.window_pos_dirty = true;
+            schedule_window_pos_save(&mut st);
+        });
+    }
+
     for cmd in commands {
         match cmd {
             TrayCommand::ShowWindow => restore_widget_from_tray(),
@@ -2601,6 +2611,7 @@ fn request_quit(state_rc: &Rc<RefCell<AppState>>) {
         st.drag_save_timer.stop();
         cancel_active_pollers(&mut st);
         flush_window_pos_if_dirty(&mut st);
+        st.tray = None;
         (st.app.clone(), st.widget.clone())
     };
     if let Some(win) = app_weak.upgrade() {
