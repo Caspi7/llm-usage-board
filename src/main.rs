@@ -14,13 +14,13 @@ use chrono::{DateTime, Local, TimeDelta, Utc};
 use llm_usage_board::{alerts, core, providers, storage, ui, updater};
 use serde::{Deserialize, Serialize};
 use slint::{
-    CloseRequestResponse, ComponentHandle, Model, ModelRc, PhysicalPosition, SharedString, Timer,
-    TimerMode, VecModel, Weak,
+    CloseRequestResponse, ComponentHandle, Model, ModelRc, PhysicalPosition, PhysicalSize,
+    SharedString, Timer, TimerMode, VecModel, Weak,
 };
 
 use core::{AsyncPoller, BackoffPolicy, ProviderId, ProviderOrigin, UsageSnapshot, UsageStatus};
 use providers::{CloudProvider, LocalAntigravityProvider, LocalCodexProvider, UsageProvider};
-use storage::{AppSettings, Storage, WindowPosition};
+use storage::{AppSettings, Storage, WindowPosition, WindowSize};
 use ui::{
     CLOUD_PROVIDERS_ORDERED, LOCAL_PROVIDERS_ORDERED, TrayCommand, TrayController, UiBoardRow,
     UiCloudKeyConfig, UiHistorySeries, UiLocalCliConfig, UiSidebarProvider, UiSortColumn,
@@ -324,7 +324,8 @@ struct AppState {
     widget: Weak<DesktopWidgetWindow>,
     main_hwnd: Option<isize>,
     widget_hwnd: Option<isize>,
-    window_pos_dirty: bool,
+    window_bounds_dirty: bool,
+    window_size: Option<WindowSize>,
     drag_save_timer: Timer,
     models: UiModels,
     tray: Option<TrayController>,
@@ -352,6 +353,7 @@ struct AppState {
     poll_tasks: Vec<tokio::task::JoinHandle<()>>,
     expected_in_cycle: usize,
     completed_in_cycle: HashSet<ProviderId>,
+    poll_started_at: Instant,
     is_polling: bool,
     test_generations: HashMap<ProviderId, u64>,
     local_scan_generations: HashMap<ProviderId, u64>,
@@ -380,6 +382,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = storage.maintenance(64);
 
     let settings = storage.load_settings()?;
+    let window_size = storage.load_window_size()?
+        .filter(|size| size.width > 0 && size.height > 0);
     let theme_mode = UiThemeMode::from_str_lossy(&settings.theme);
     let system_dark = ui::detect_system_dark_mode();
 
@@ -413,10 +417,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     app.set_current_version(SharedString::from(env!("CARGO_PKG_VERSION")));
     app.set_latest_version(SharedString::from(env!("CARGO_PKG_VERSION")));
+    app.set_auto_check_updates(settings.auto_update);
     app.set_history_window_days(1);
     widget.set_status_text(app.get_status_text());
 
-    let (init_x, init_y) = target_widget_position(&settings);
+    if let Some(size) = window_size {
+        widget.window().set_size(PhysicalSize::new(size.width as u32, size.height as u32));
+    }
+    let (init_x, init_y) = target_widget_position(&settings, window_size);
     widget
         .window()
         .set_position(PhysicalPosition::new(init_x, init_y));
@@ -429,7 +437,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         widget: widget.as_weak(),
         main_hwnd: None,
         widget_hwnd: None,
-        window_pos_dirty: false,
+        window_bounds_dirty: false,
+        window_size,
         drag_save_timer: Timer::default(),
         models,
         tray,
@@ -457,6 +466,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         poll_tasks: Vec::new(),
         expected_in_cycle: 0,
         completed_in_cycle: HashSet::new(),
+        poll_started_at: Instant::now(),
         is_polling: false,
         test_generations: HashMap::new(),
         local_scan_generations: HashMap::new(),
@@ -836,6 +846,24 @@ fn wire_callbacks(app: &MainWindow, state: &Rc<RefCell<AppState>>) {
         }
     });
 
+    app.on_auto_check_updates_toggled({
+        let state = Rc::clone(state);
+        move |enabled| {
+            let mut st = state.borrow_mut();
+            let previous = st.settings.auto_update;
+            st.settings.auto_update = enabled;
+            if let Err(err) = st.storage.save_settings(&st.settings) {
+                st.settings.auto_update = previous;
+                if let Some(win) = st.app.upgrade() {
+                    win.set_auto_check_updates(previous);
+                }
+                set_status_text_all(&st, &format!("Could not save update preference: {err}"));
+            } else if enabled {
+                trigger_update_check(&mut st, true);
+            }
+        }
+    });
+
     app.on_install_update({
         let state = Rc::clone(state);
         move || {
@@ -873,13 +901,8 @@ fn wire_widget_callbacks(
                 let mut st = state.borrow_mut();
                 resolve_widget_hwnd(&mut st)
             };
-            if let Some(hwnd) = hwnd
-                && let Some(pos) = ui::desktop::begin_native_drag(hwnd)
-            {
-                let mut st = state.borrow_mut();
-                st.settings.window_pos = Some(WindowPosition { x: pos.0, y: pos.1 });
-                st.window_pos_dirty = true;
-                schedule_window_pos_save(&mut st);
+            if let Some(hwnd) = hwnd {
+                ui::desktop::begin_native_drag(hwnd);
             }
         }
     });
@@ -936,8 +959,12 @@ fn wire_widget_callbacks(
     widget.on_open_updates({
         let state = Rc::clone(state);
         move || {
-            if let Some(win) = state.borrow().app.upgrade() {
+            let win = state.borrow().app.upgrade();
+            if let Some(win) = win {
                 win.set_show_update_modal(true);
+                if win.get_release_notes().is_empty() {
+                    trigger_update_check(&mut state.borrow_mut(), true);
+                }
             }
             show_main_window(&state, None);
         }
@@ -948,7 +975,7 @@ fn wire_widget_callbacks(
         move || {
             let widget_weak = {
                 let mut st = state.borrow_mut();
-                flush_window_pos_if_dirty(&mut st);
+                flush_widget_bounds(&mut st);
                 st.widget.clone()
             };
             if let Some(w) = widget_weak.upgrade() {
@@ -961,7 +988,7 @@ fn wire_widget_callbacks(
         let state = Rc::clone(state);
         move || {
             if tray_available {
-                flush_window_pos_if_dirty(&mut state.borrow_mut());
+                flush_widget_bounds(&mut state.borrow_mut());
             } else {
                 request_quit(&state);
             }
@@ -1067,11 +1094,12 @@ fn start_poll_cycle(state: &mut AppState) {
     state.expected_in_cycle = total;
     state.completed_in_cycle.clear();
     state.is_polling = true;
+    state.poll_started_at = Instant::now();
 
     set_is_polling_all(state, true);
     if let Some(win) = state.app.upgrade() {
         win.set_poll_progress(0.0);
-        win.set_progress_detail(SharedString::from(format!("0/{total} · polling…")));
+        win.set_progress_detail(SharedString::from(format!("0% · 0/{total} · ETA estimating…")));
     }
     set_status_text_all(state, &format!("Polling {total} active provider(s)…"));
 
@@ -1167,7 +1195,10 @@ fn handle_polled_snapshot(
             set_status_text_all(state, &format!("Synced {total} active provider(s)"));
         } else if let Some(win) = state.app.upgrade() {
             win.set_poll_progress(progress);
-            win.set_progress_detail(SharedString::from(format!("{done}/{total} · polling…")));
+            let eta = progress_eta(state.poll_started_at.elapsed(), done as u64, total as u64);
+            win.set_progress_detail(SharedString::from(format!(
+                "{:.0}% · {done}/{total} · {eta}", progress * 100.0
+            )));
         }
     } else if let Some(win) = state.app.upgrade() {
         win.set_last_sync_text(SharedString::from(format!(
@@ -1711,6 +1742,40 @@ fn escape_csv(value: &str) -> String {
     }
 }
 
+#[derive(Deserialize)]
+struct GitHubReleaseNotes {
+    tag_name: String,
+    body: Option<String>,
+}
+
+async fn fetch_release_notes(updater: &GitHubUpdater) -> Result<String, reqwest::Error> {
+    // The updater builds this URL from the validated repository owner and name.
+    let repo = updater.fallback_url()
+        .strip_prefix("https://github.com/")
+        .and_then(|path| path.strip_suffix("/releases/latest"))
+        .expect("GitHub release URL");
+    let releases: Vec<GitHubReleaseNotes> = reqwest::Client::builder()
+        .https_only(true)
+        .user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(15))
+        .build()?
+        .get(format!("https://api.github.com/repos/{repo}/releases"))
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .query(&[("per_page", 100)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(releases.into_iter()
+        .map(|release| {
+            let body = release.body.as_deref().map(str::trim).filter(|body| !body.is_empty());
+            format!("{}\n\n{}", release.tag_name, body.unwrap_or("No release notes published."))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n"))
+}
+
 fn trigger_update_check(state: &mut AppState, manual: bool) {
     let Some(updater) = state.updater.clone() else {
         if manual && let Some(win) = state.app.upgrade() {
@@ -1721,7 +1786,7 @@ fn trigger_update_check(state: &mut AppState, manual: bool) {
         return;
     };
 
-    if state.update_checking {
+    if state.update_checking || state.update_downloading {
         return;
     }
 
@@ -1729,12 +1794,19 @@ fn trigger_update_check(state: &mut AppState, manual: bool) {
     state.update_check_generation = state.update_check_generation.wrapping_add(1);
     let generation = state.update_check_generation;
 
-    if manual && let Some(win) = state.app.upgrade() {
+    if let Some(win) = state.app.upgrade() {
+        win.set_update_checking(true);
         win.set_update_sha256(SharedString::from("Checking GitHub Releases for updates…"));
+        if win.get_release_notes().is_empty() {
+            win.set_release_notes(SharedString::from("Loading GitHub release notes…"));
+        }
     }
 
     state.runtime.spawn(async move {
-        let result = updater.check_for_update(env!("CARGO_PKG_VERSION")).await;
+        let (result, notes) = tokio::join!(
+            updater.check_for_update(env!("CARGO_PKG_VERSION")),
+            fetch_release_notes(&updater),
+        );
         let fallback_url = updater.fallback_url().to_owned();
         let _ = slint::invoke_from_event_loop(move || {
             with_app_state(|state_rc| {
@@ -1744,6 +1816,15 @@ fn trigger_update_check(state: &mut AppState, manual: bool) {
                 }
                 st.update_checking = false;
                 let win_opt = st.app.upgrade();
+                if let Some(win) = &win_opt {
+                    win.set_update_checking(false);
+                    let notes = match notes {
+                        Ok(notes) if !notes.is_empty() => notes,
+                        Ok(_) => "No GitHub release notes published.".into(),
+                        Err(err) => format!("Could not load GitHub release notes: {err}\n\n{fallback_url}"),
+                    };
+                    win.set_release_notes(SharedString::from(notes));
+                }
                 match result {
                     Ok(Some(release)) => {
                         let tag = release.tag_name().to_owned();
@@ -1755,14 +1836,6 @@ fn trigger_update_check(state: &mut AppState, manual: bool) {
                             win.set_update_sha256(SharedString::from(format!(
                                 "SHA-256 will be verified against GitHub Release {tag} during download"
                             )));
-                            win.set_release_notes(SharedString::from(format!(
-                                "LLM Usage Board {tag} is ready to install.\n\n\
-                                • Current installed version: v{}\n\
-                                • Target release: {tag}\n\
-                                • Security: Installer payload and SHA-256 checksum are verified before handoff\n\
-                                • Manual releases page: {fallback_url}",
-                                env!("CARGO_PKG_VERSION")
-                            )));
                         }
                         set_status_text_all(&st, &format!("Update v{clean_ver} is available"));
                     }
@@ -1771,25 +1844,14 @@ fn trigger_update_check(state: &mut AppState, manual: bool) {
                         set_update_available_all(&st, false);
                         if let Some(win) = win_opt {
                             win.set_latest_version(SharedString::from(env!("CARGO_PKG_VERSION")));
-                            if manual {
-                                win.set_update_sha256(SharedString::from(
-                                    "No newer release found — you are running the latest version",
-                                ));
-                            }
+                            win.set_update_sha256(SharedString::from("No newer release found"));
                         }
                     }
                     Err(err) => {
-                        if manual {
-                            set_update_available_all(&st, false);
-                            if let Some(win) = win_opt {
-                                win.set_update_sha256(SharedString::from(format!(
-                                    "Update check failed: {err}"
-                                )));
-                                win.set_release_notes(SharedString::from(format!(
-                                    "Unable to reach GitHub Releases automatically ({err}).\n\n\
-                                    Manual downloads remain available at:\n{fallback_url}"
-                                )));
-                            }
+                        if let Some(win) = win_opt {
+                            win.set_update_sha256(SharedString::from(format!(
+                                "Update check failed: {err}"
+                            )));
                         }
                     }
                 }
@@ -1799,7 +1861,7 @@ fn trigger_update_check(state: &mut AppState, manual: bool) {
 }
 
 fn trigger_update_install(state: &mut AppState) {
-    if state.update_downloading {
+    if state.update_downloading || state.update_checking {
         return;
     }
     let Some(updater) = state.updater.clone() else {
@@ -1823,6 +1885,8 @@ fn trigger_update_install(state: &mut AppState) {
     let app_weak = state.app.clone();
     if let Some(win) = state.app.upgrade() {
         win.set_update_downloading(true);
+        win.set_download_progress(0.0);
+        win.set_download_detail(SharedString::from("ETA estimating…"));
         win.set_update_sha256(SharedString::from(
             "Downloading installer and verifying SHA-256…",
         ));
@@ -1830,9 +1894,11 @@ fn trigger_update_install(state: &mut AppState) {
     set_status_text_all(state, "Downloading verified update…");
 
     state.runtime.spawn(async move {
+        let mut download_started_at = None;
         let mut last_emit = Instant::now() - Duration::from_secs(1);
         let result = updater
             .download_installer(&release, None, &staging_root, |progress| {
+                let elapsed = download_started_at.get_or_insert_with(Instant::now).elapsed();
                 if last_emit.elapsed() >= Duration::from_millis(120)
                     || progress.total_bytes.is_some_and(|t| progress.downloaded_bytes >= t)
                 {
@@ -1840,7 +1906,7 @@ fn trigger_update_install(state: &mut AppState) {
                     let weak = app_weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(win) = weak.upgrade() {
-                            update_download_progress_ui(&win, progress);
+                            update_download_progress_ui(&win, progress, elapsed);
                         }
                     });
                 }
@@ -1856,21 +1922,32 @@ fn trigger_update_install(state: &mut AppState) {
     });
 }
 
-fn update_download_progress_ui(win: &MainWindow, progress: DownloadProgress) {
+fn progress_eta(elapsed: Duration, completed: u64, total: u64) -> String {
+    if completed == 0 {
+        return "ETA estimating…".into();
+    }
+    let seconds = (elapsed.as_secs_f64() * total.saturating_sub(completed) as f64
+        / completed as f64).ceil() as u64;
+    if seconds >= 60 {
+        format!("ETA {}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("ETA {seconds}s")
+    }
+}
+
+fn update_download_progress_ui(win: &MainWindow, progress: DownloadProgress, elapsed: Duration) {
     let kb_done = progress.downloaded_bytes / 1024;
-    if let Some(total) = progress.total_bytes.filter(|&t| t > 0) {
+    let detail = if let Some(total) = progress.total_bytes.filter(|&t| t > 0) {
         let kb_total = total / 1024;
         let ratio = (progress.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0);
-        win.set_poll_progress(ratio);
-        win.set_update_sha256(SharedString::from(format!(
-            "Downloading installer… {kb_done} KB / {kb_total} KB ({:.0}%)",
-            ratio * 100.0
-        )));
+        let eta = progress_eta(elapsed, progress.downloaded_bytes, total);
+        win.set_download_progress(ratio);
+        format!("{kb_done}/{kb_total} KiB · {:.0}% · {eta}", ratio * 100.0)
     } else {
-        win.set_update_sha256(SharedString::from(format!(
-            "Downloading installer… {kb_done} KB"
-        )));
-    }
+        format!("{kb_done} KiB · ETA unavailable")
+    };
+    win.set_update_sha256(SharedString::from(format!("Downloading… {detail}")));
+    win.set_download_detail(SharedString::from(detail));
 }
 
 fn complete_update_handoff(
@@ -1896,7 +1973,6 @@ fn complete_update_handoff(
                     st.update_downloading = false;
                     if let Some(win) = st.app.upgrade() {
                         win.set_update_downloading(false);
-                        win.set_poll_progress(0.0);
                         win.set_update_sha256(SharedString::from(format!(
                             "Installer handoff failed: {}",
                             err.reason
@@ -1917,7 +1993,6 @@ fn complete_update_handoff(
             st.update_downloading = false;
             if let Some(win) = st.app.upgrade() {
                 win.set_update_downloading(false);
-                win.set_poll_progress(0.0);
                 win.set_update_sha256(SharedString::from(format!("Download failed: {err}")));
             }
             set_status_text_all(&st, &format!("Update failed: {err} — {fallback_url}"));
@@ -2326,19 +2401,23 @@ fn set_status_strip(state: &AppState, text: &str, detail: Option<&str>) {
     }
 }
 
-fn target_widget_position(settings: &AppSettings) -> (i32, i32) {
+fn target_widget_position(settings: &AppSettings, size: Option<WindowSize>) -> (i32, i32) {
     #[cfg(windows)]
     {
+        let size_for_visibility = size.unwrap_or(WindowSize { width: 480, height: 220 });
         if let Some(pos) = settings
             .window_pos
-            .filter(|p| ui::desktop::is_on_screen(p.x, p.y, 480, 220))
+            .filter(|p| ui::desktop::is_on_screen(
+                p.x, p.y, size_for_visibility.width, size_for_visibility.height,
+            ))
         {
             return (pos.x, pos.y);
         }
-        ui::desktop::default_widget_position(500, 260)
+        ui::desktop::default_widget_position(size.map_or(500, |size| size.width), 260)
     }
     #[cfg(not(windows))]
     {
+        let _ = size;
         if let Some(pos) = settings.window_pos.filter(|p| p.x > -30_000 && p.y > -30_000) {
             return (pos.x, pos.y);
         }
@@ -2395,15 +2474,16 @@ fn sync_main_window_dwm(state: &mut AppState, mode: UiThemeMode, system_dark: bo
 fn pin_and_position_widget(state_rc: &Rc<RefCell<AppState>>) {
     #[cfg(windows)]
     {
-        let (hwnd_opt, target_x, target_y) = {
+        let (hwnd_opt, target_x, target_y, size) = {
             let mut st = state_rc.borrow_mut();
             let hwnd = resolve_widget_hwnd(&mut st);
-            let (x, y) = target_widget_position(&st.settings);
-            (hwnd, x, y)
+            let size = st.window_size;
+            let (x, y) = target_widget_position(&st.settings, size);
+            (hwnd, x, y, size)
         };
         if let Some(hwnd) = hwnd_opt {
             ui::desktop::pin_to_desktop_bottom(hwnd);
-            let _ = ui::desktop::set_window_position(hwnd, target_x, target_y);
+            ui::desktop::set_window_bounds(hwnd, target_x, target_y, size);
         }
     }
     #[cfg(not(windows))]
@@ -2428,34 +2508,47 @@ fn handle_widget_drag_delta(state_rc: &Rc<RefCell<AppState>>, dx: f32, dy: f32) 
         return;
     }
     #[cfg(windows)]
-    if let Some(hwnd) = hwnd_opt {
-        let (x, y) = ui::desktop::move_window_by(hwnd, move_dx, move_dy);
-        if x > -30_000 && y > -30_000 {
-            let mut st = state_rc.borrow_mut();
-            st.settings.window_pos = Some(WindowPosition { x, y });
-            st.window_pos_dirty = true;
-            schedule_window_pos_save(&mut st);
-        }
+    if let Some(hwnd) = hwnd_opt
+        && let Some((pos, size)) = ui::desktop::move_window_by(hwnd, move_dx, move_dy)
+    {
+        let mut st = state_rc.borrow_mut();
+        store_widget_bounds(&mut st, pos, size);
+        schedule_widget_bounds_save(&mut st);
     }
     #[cfg(not(windows))]
     let _ = hwnd_opt;
 }
 
-fn schedule_window_pos_save(state: &mut AppState) {
+#[cfg(windows)]
+fn store_widget_bounds(state: &mut AppState, pos: WindowPosition, size: WindowSize) {
+    if state.settings.window_pos != Some(pos) || state.window_size != Some(size) {
+        state.settings.window_pos = Some(pos);
+        state.window_size = Some(size);
+        state.window_bounds_dirty = true;
+    }
+}
+
+#[cfg(windows)]
+fn schedule_widget_bounds_save(state: &mut AppState) {
     state.drag_save_timer.stop();
     state
         .drag_save_timer
         .start(TimerMode::SingleShot, Duration::from_millis(350), || {
             with_app_state(|state_rc| {
-                flush_window_pos_if_dirty(&mut state_rc.borrow_mut());
+                flush_widget_bounds(&mut state_rc.borrow_mut());
             });
         });
 }
 
-fn flush_window_pos_if_dirty(state: &mut AppState) {
-    if state.window_pos_dirty {
-        let _ = state.storage.save_settings(&state.settings);
-        state.window_pos_dirty = false;
+fn flush_widget_bounds(state: &mut AppState) {
+    #[cfg(windows)]
+    if let Some((pos, size)) = ui::desktop::take_last_widget_bounds() {
+        store_widget_bounds(state, pos, size);
+    }
+    if state.window_bounds_dirty
+        && state.storage.save_settings_with_window_size(&state.settings, state.window_size).is_ok()
+    {
+        state.window_bounds_dirty = false;
     }
 }
 
@@ -2504,12 +2597,11 @@ fn drain_tray_events() {
     .unwrap_or_default();
 
     #[cfg(windows)]
-    if let Some((x, y)) = ui::desktop::take_last_moved_pos() {
+    if let Some((pos, size)) = ui::desktop::take_last_widget_bounds() {
         with_app_state(|state_rc| {
             let mut st = state_rc.borrow_mut();
-            st.settings.window_pos = Some(WindowPosition { x, y });
-            st.window_pos_dirty = true;
-            schedule_window_pos_save(&mut st);
+            store_widget_bounds(&mut st, pos, size);
+            schedule_widget_bounds_save(&mut st);
         });
     }
 
@@ -2580,7 +2672,7 @@ fn restore_widget_from_tray() {
 }
 
 fn minimize_window_to_tray(state: &mut AppState) {
-    flush_window_pos_if_dirty(state);
+    flush_widget_bounds(state);
     if let Some(win) = state.app.upgrade() {
         let _ = win.hide();
     }
@@ -2591,7 +2683,7 @@ fn request_quit(state_rc: &Rc<RefCell<AppState>>) {
         let mut st = state_rc.borrow_mut();
         st.drag_save_timer.stop();
         cancel_active_pollers(&mut st);
-        flush_window_pos_if_dirty(&mut st);
+        flush_widget_bounds(&mut st);
         st.tray = None;
         (st.app.clone(), st.widget.clone())
     };
@@ -2608,7 +2700,7 @@ fn shutdown_cleanup(state_rc: &Rc<RefCell<AppState>>) {
     let mut st = state_rc.borrow_mut();
     st.drag_save_timer.stop();
     cancel_active_pollers(&mut st);
-    flush_window_pos_if_dirty(&mut st);
+    flush_widget_bounds(&mut st);
     let _ = st.storage.maintenance(32);
 }
 

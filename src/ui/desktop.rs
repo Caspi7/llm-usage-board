@@ -3,6 +3,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use crate::storage::{WindowPosition, WindowSize};
+
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -27,12 +29,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 thread_local! {
     // Install and dispatch on each window's owning thread. Never borrow across a Win32 call.
     static ORIGINAL_PROCS: RefCell<HashMap<isize, WNDPROC>> = RefCell::default();
-    static LAST_MOVED_POS: RefCell<Option<(i32, i32)>> = const { RefCell::new(None) };
+    static LAST_WIDGET_BOUNDS: RefCell<Option<(WindowPosition, WindowSize)>> = const { RefCell::new(None) };
 }
 
-/// Returns and clears the last `(x, y)` position recorded when the user finished dragging/resizing.
-pub fn take_last_moved_pos() -> Option<(i32, i32)> {
-    LAST_MOVED_POS.with(|slot| slot.borrow_mut().take())
+/// Returns and clears the bounds recorded when the user finished dragging or resizing.
+pub fn take_last_widget_bounds() -> Option<(WindowPosition, WindowSize)> {
+    LAST_WIDGET_BOUNDS.with(|slot| slot.borrow_mut().take())
 }
 
 /// Pins a top-level widget to the desktop, excludes it from Alt+Tab/Taskbar, and installs native drag/resize.
@@ -164,40 +166,46 @@ unsafe extern "system" fn widget_wndproc(
         let position = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
         position.hwndInsertAfter = HWND_BOTTOM;
     } else if message == WM_EXITSIZEMOVE {
-        let mut rect = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-            LAST_MOVED_POS.with(|slot| *slot.borrow_mut() = Some((rect.left, rect.top)));
-        }
+        LAST_WIDGET_BOUNDS.with(|slot| *slot.borrow_mut() = window_bounds(hwnd_raw));
     } else if message == WM_NCDESTROY {
         ORIGINAL_PROCS.with(|procs| procs.borrow_mut().remove(&hwnd_raw));
     }
     result
 }
 
-/// Moves the widget by a screen-coordinate delta and returns its resulting position.
-pub fn move_window_by(hwnd_raw: isize, dx: i32, dy: i32) -> (i32, i32) {
+fn window_bounds(hwnd_raw: isize) -> Option<(WindowPosition, WindowSize)> {
     let hwnd = HWND(hwnd_raw as *mut _);
     let mut bounds = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut bounds) }.is_err() {
-        return (0, 0);
-    }
-    set_window_position(
-        hwnd_raw,
-        bounds.left.saturating_add(dx),
-        bounds.top.saturating_add(dy),
-    )
+    unsafe { GetWindowRect(hwnd, &mut bounds) }.ok()?;
+    let size = WindowSize {
+        width: bounds.right - bounds.left,
+        height: bounds.bottom - bounds.top,
+    };
+    (size.width > 0 && size.height > 0 && !unsafe { IsIconic(hwnd) }.as_bool())
+        .then_some((WindowPosition { x: bounds.left, y: bounds.top }, size))
 }
 
-/// Moves the widget to screen coordinates without resizing or activating it.
-pub fn set_window_position(hwnd_raw: isize, x: i32, y: i32) -> (i32, i32) {
+/// Moves the widget by a screen-coordinate delta and returns its resulting bounds.
+pub fn move_window_by(hwnd_raw: isize, dx: i32, dy: i32) -> Option<(WindowPosition, WindowSize)> {
+    let (pos, _) = window_bounds(hwnd_raw)?;
+    set_window_bounds(
+        hwnd_raw,
+        pos.x.saturating_add(dx),
+        pos.y.saturating_add(dy),
+        None,
+    );
+    window_bounds(hwnd_raw)
+}
+
+/// Moves and optionally resizes the widget without activating it.
+pub fn set_window_bounds(hwnd_raw: isize, x: i32, y: i32, size: Option<WindowSize>) {
     let hwnd = HWND(hwnd_raw as *mut _);
-    let mut bounds = RECT::default();
+    let (width, height, flags) = match size {
+        Some(size) => (size.width, size.height, SWP_NOACTIVATE | SWP_NOZORDER),
+        None => (0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER),
+    };
     unsafe {
-        let _ = SetWindowPos(hwnd, HWND_BOTTOM, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
-        match GetWindowRect(hwnd, &mut bounds) {
-            Ok(()) => (bounds.left, bounds.top),
-            Err(_) => (x, y),
-        }
+        let _ = SetWindowPos(hwnd, HWND_BOTTOM, x, y, width, height, flags);
     }
 }
 
@@ -236,22 +244,18 @@ pub fn is_on_screen(x: i32, y: i32, width: i32, height: i32) -> bool {
         return x >= 0 && y >= 0 && x < 4000 && y < 4000;
     }
     let min_visible = 60;
-    x + width > vx + min_visible
+    x.saturating_add(width) > vx + min_visible
         && x < vx + vw - min_visible
-        && y + height > vy + min_visible
+        && y.saturating_add(height) > vy + min_visible
         && y < vy + vh - min_visible
 }
 
 /// Initiates native Win32 caption dragging on a frameless widget window.
-pub fn begin_native_drag(hwnd_raw: isize) -> Option<(i32, i32)> {
+pub fn begin_native_drag(hwnd_raw: isize) {
     let hwnd = HWND(hwnd_raw as *mut _);
-    let mut bounds = RECT::default();
     unsafe {
         let _ = ReleaseCapture();
         let _ = PostMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
-        GetWindowRect(hwnd, &mut bounds)
-            .ok()
-            .map(|()| (bounds.left, bounds.top))
     }
 }
 

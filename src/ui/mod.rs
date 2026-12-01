@@ -398,7 +398,7 @@ pub struct TrayController {
 }
 
 impl TrayController {
-    /// Creates a Windows system tray icon with menu items and the Fluent navy/cyan/gold app glyph.
+    /// Creates the Windows system tray icon and its menu.
     pub fn new(tooltip: &str) -> Result<Self, UiError> {
         let show_item = MenuItem::new("Show LLM Usage Board", true, None);
         let refresh_item = MenuItem::new("Refresh Now", true, None);
@@ -481,7 +481,7 @@ impl TrayController {
     }
 }
 
-/// Generates a crisp RGBA square app icon matching the Fluent navy/cyan/gold design tokens.
+/// Generates the square RGBA app icon.
 pub fn generate_app_icon_rgba(size: u32) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let s = size as f32;
@@ -498,8 +498,13 @@ pub fn generate_app_icon_rgba(size: u32) -> Vec<u8> {
                 continue;
             }
 
-            // Fluent blue rounded square (#0078d4)
-            let mut pixel = [0x00u8, 0x78u8, 0xD4u8, 0xFFu8];
+            // Fluent Emerald Green gradient rounded square (#16a34a -> #15803d)
+            let span = (s - margin * 2.0).max(1.0);
+            let t = (((fx - margin) + (fy - margin)) / (2.0 * span)).clamp(0.0, 1.0);
+            let r = (0x16 as f32 + (0x15 as f32 - 0x16 as f32) * t).round() as u8;
+            let g = (0xA3 as f32 + (0x80 as f32 - 0xA3 as f32) * t).round() as u8;
+            let b = (0x4A as f32 + (0x3D as f32 - 0x4A as f32) * t).round() as u8;
+            let mut pixel = [r, g, b, 0xFFu8];
 
             // Three ascending pure-white usage bars (#ffffff)
             let bar_w = (s * 0.14).max(2.0);

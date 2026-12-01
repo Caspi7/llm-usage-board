@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use rusqlite::{Connection, Result, params};
+use rusqlite::{Connection, OptionalExtension, Result, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +27,12 @@ pub struct SparklinePoint {
 pub struct WindowPosition {
     pub x: i32,
     pub y: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSize {
+    pub width: i32,
+    pub height: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +67,7 @@ impl Storage {
         Self::initialize(Connection::open_in_memory()?)
     }
 
-    fn initialize(connection: Connection) -> Result<Self> {
+    fn initialize(mut connection: Connection) -> Result<Self> {
         connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         let auto_vacuum: u32 =
             connection.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
@@ -69,9 +75,9 @@ impl Storage {
             // Existing databases created without auto-vacuum need a one-time rebuild.
             connection.execute_batch("VACUUM")?;
         }
-        connection.execute_batch(
-            r#"BEGIN;
-            CREATE TABLE IF NOT EXISTS usage_snapshots (
+        let schema = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        schema.execute_batch(
+            r#"CREATE TABLE IF NOT EXISTS usage_snapshots (
                 id INTEGER PRIMARY KEY,
                 provider TEXT NOT NULL,
                 used REAL NOT NULL,
@@ -88,10 +94,19 @@ impl Storage {
                 theme TEXT NOT NULL,
                 auto_update INTEGER NOT NULL CHECK (auto_update IN (0, 1)),
                 compact_mode INTEGER NOT NULL CHECK (compact_mode IN (0, 1)),
-                window_pos TEXT
-            );
-            COMMIT;"#,
+                window_pos TEXT,
+                window_size TEXT
+            );"#,
         )?;
+        let has_window_size = schema.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('app_settings') WHERE name = 'window_size')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_window_size {
+            schema.execute("ALTER TABLE app_settings ADD COLUMN window_size TEXT", [])?;
+        }
+        schema.commit()?;
         let storage = Self { connection };
         storage.optimize()?;
         Ok(storage)
@@ -184,18 +199,51 @@ impl Storage {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        self.save_settings_with_window_size(settings, None)
+    }
+
+    pub fn load_window_size(&self) -> Result<Option<WindowSize>> {
+        self.connection
+            .query_row("SELECT window_size FROM app_settings WHERE id = 1", [], |row| {
+                row.get::<_, Option<String>>(0)?
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })
+            })
+            .optional()
+            .map(Option::flatten)
+    }
+
+    pub fn save_settings_with_window_size(
+        &self,
+        settings: &AppSettings,
+        window_size: Option<WindowSize>,
+    ) -> Result<()> {
         let window_pos = settings
             .window_pos
             .as_ref()
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let window_size = window_size
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         self.connection.execute(
-            "INSERT INTO app_settings (id, theme, auto_update, compact_mode, window_pos)
-             VALUES (1, ?1, ?2, ?3, ?4)
+            "INSERT INTO app_settings (id, theme, auto_update, compact_mode, window_pos, window_size)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET theme = excluded.theme, auto_update = excluded.auto_update,
-                 compact_mode = excluded.compact_mode, window_pos = excluded.window_pos",
-            params![settings.theme, settings.auto_update, settings.compact_mode, window_pos],
+                 compact_mode = excluded.compact_mode, window_pos = excluded.window_pos,
+                 window_size = COALESCE(excluded.window_size, app_settings.window_size)",
+            params![settings.theme, settings.auto_update, settings.compact_mode, window_pos, window_size],
         )?;
         Ok(())
     }
@@ -292,6 +340,35 @@ mod tests {
         assert_eq!(storage.load_settings().unwrap(), AppSettings::default());
         let rows: u32 = storage.connection.query_row("SELECT COUNT(*) FROM app_settings", [], |row| row.get(0)).unwrap();
         assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn migrates_widget_bounds_and_preserves_size_on_preference_changes() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            r#"CREATE TABLE app_settings (
+                id INTEGER PRIMARY KEY,
+                theme TEXT NOT NULL,
+                auto_update INTEGER NOT NULL,
+                compact_mode INTEGER NOT NULL,
+                window_pos TEXT
+            );
+            INSERT INTO app_settings VALUES (1, 'dark', 1, 0, '{"x":-420,"y":120}');"#,
+        ).unwrap();
+        let storage = Storage::initialize(connection).unwrap();
+        let mut settings = storage.load_settings().unwrap();
+        assert_eq!(settings.window_pos, Some(WindowPosition { x: -420, y: 120 }));
+        assert_eq!(storage.load_window_size().unwrap(), None);
+
+        let size = WindowSize { width: 500, height: 260 };
+        settings.window_pos = Some(WindowPosition { x: -390, y: 100 });
+        storage.save_settings_with_window_size(&settings, Some(size)).unwrap();
+        settings.auto_update = false;
+        storage.save_settings(&settings).unwrap();
+
+        let reopened = Storage::initialize(storage.connection).unwrap();
+        assert_eq!(reopened.load_settings().unwrap(), settings);
+        assert_eq!(reopened.load_window_size().unwrap(), Some(size));
     }
 
     #[test]

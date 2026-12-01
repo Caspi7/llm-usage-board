@@ -1,5 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="LLM Usage Board Fluent Blue app icon">
-  <rect x="16" y="16" width="224" height="224" rx="44" fill="#0078d4"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="LLM Usage Board Fluent Emerald Green app icon">
+  <defs>
+    <linearGradient id="emerald-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#16a34a"/>
+      <stop offset="100%" stop-color="#15803d"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="224" height="224" rx="44" fill="url(#emerald-bg)"/>
   <rect x="64" y="132" width="28" height="56" rx="10" fill="#ffffff"/>
   <rect x="114" y="92" width="28" height="96" rx="10" fill="#ffffff"/>
   <rect x="164" y="68" width="28" height="120" rx="10" fill="#ffffff"/>

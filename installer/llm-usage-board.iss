@@ -1,8 +1,8 @@
 ; Inno Setup script for Live LLM Usage Desktop Board
-; Synchronized version with Cargo.toml (1.2.4)
+; Synchronized version with Cargo.toml (1.3.0)
 
 #define MyAppName "LLM Usage Board"
-#define MyAppVersion "1.2.8"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "Caspar"
 #define MyAppURL "https://github.com/Caspi7/llm-usage-board"
 #define MyAppExeName "llm-usage-board.exe"
@@ -22,7 +22,7 @@ DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
 OutputDir=..\target\installer
-OutputBaseFilename=llm-usage-board-{#MyAppVersion}-setup
+OutputBaseFilename=LlmUsageBoard_Setup_x64_{#MyAppVersion}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -54,15 +54,18 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 function ParseSemVer(const S: String; var Maj, Min, Pat: Integer): Boolean;
 var
   Clean, Part: String;
-  P1, P2, DashPos: Integer;
+  P1, P2, SuffixPos: Integer;
 begin
   Result := False;
   Clean := Trim(S);
   if (Length(Clean) > 0) and ((Clean[1] = 'v') or (Clean[1] = 'V')) then
     Delete(Clean, 1, 1);
-  DashPos := Pos('-', Clean);
-  if DashPos > 0 then
-    Clean := Copy(Clean, 1, DashPos - 1);
+  SuffixPos := Pos('+', Clean);
+  if SuffixPos > 0 then
+    Delete(Clean, SuffixPos, Length(Clean));
+  SuffixPos := Pos('-', Clean);
+  if SuffixPos > 0 then
+    Delete(Clean, SuffixPos, Length(Clean));
   P1 := Pos('.', Clean);
   if P1 = 0 then Exit;
   Part := Copy(Clean, 1, P1 - 1);
@@ -140,17 +143,29 @@ begin
   end;
 end;
 
+function IsUpdateMode(): Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  for I := 1 to ParamCount() do
+    if CompareText(ParamStr(I), '/UPDATE') = 0 then
+      Exit;
+  Result := False;
+end;
+
 function InitializeSetup(): Boolean;
 var
-  InstalledVer, LatestTag: String;
+  InstalledVer, LatestTag, NewestLocalVer: String;
   ErrorCode: Integer;
   UninstallKey: String;
 begin
   Result := True;
-  if WizardSilent() then
+  if WizardSilent() or IsUpdateMode() then
     Exit;
 
   { 1. Check currently installed version }
+  NewestLocalVer := '{#MyAppVersion}';
   UninstallKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1';
   if RegQueryStringValue(HKCU, UninstallKey, 'DisplayVersion', InstalledVer) then begin
     if CompareSemVer(InstalledVer, '{#MyAppVersion}') > 0 then begin
@@ -158,16 +173,36 @@ begin
         Result := False;
         Exit;
       end;
+      NewestLocalVer := InstalledVer;
     end;
   end;
 
   { 2. Live check against GitHub Releases }
   LatestTag := FetchLatestGitHubTag();
-  if (LatestTag <> '') and (CompareSemVer(LatestTag, '{#MyAppVersion}') > 0) then begin
+  if CompareSemVer(LatestTag, NewestLocalVer) > 0 then begin
     if MsgBox('A newer release (' + LatestTag + ') of {#MyAppName} is available on GitHub (this installer is v{#MyAppVersion}).' + #13#10 + #13#10 + 'Open the GitHub Releases page to download the latest installer?', mbConfirmation, MB_YESNO) = IDYES then begin
-      ShellExec('open', '{#MyAppURL}/releases/latest', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
-      Result := False;
-      Exit;
+      if ShellExec('open', '{#MyAppURL}/releases/latest', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode) then
+        Result := False
+      else
+        MsgBox('Could not open GitHub Releases. Setup will continue with the bundled version.', mbInformation, MB_OK);
     end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
+begin
+  if (CurUninstallStep <> usPostUninstall) or UninstallSilent() then
+    Exit;
+
+  DataDir := ExpandConstant('{localappdata}\LlmUsageBoard');
+  if not DirExists(DataDir) then
+    Exit;
+
+  if MsgBox('Delete your LLM Usage Board history, settings, and saved API keys?' + #13#10 + DataDir,
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then begin
+    if not DelTree(DataDir, True, True, True) then
+      MsgBox('Some user data could not be removed from:' + #13#10 + DataDir, mbInformation, MB_OK);
   end;
 end;

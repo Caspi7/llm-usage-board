@@ -78,11 +78,15 @@ export component MainWindow inherits Window {
 
     // Update & Release Notes modal
     in-out property <bool> update-available: false;
-    in-out property <string> current-version: "0.1.0";
-    in-out property <string> latest-version: "0.1.0";
-    in-out property <string> update-sha256: "SHA-256 verified against GitHub Release manifest";
-    in-out property <string> release-notes: "LLM Usage Board v0.1.0\n\n• Live local CLI quota monitoring (Codex CLI, Antigravity)\n• 9 Cloud LLM API usage & billing trackers with DPAPI-encrypted secret storage\n• 24h / 7d SQLite history sparklines and burn-rate alerts\n• Windows 11 Fluent 4-mode theme system (System, Light, Dark, Dark Blue) with DWM titlebar sync\n• 1-click SHA-256 verified GitHub Release updater";
+    in-out property <string> current-version;
+    in-out property <string> latest-version;
+    in-out property <string> update-sha256;
+    in-out property <string> release-notes;
+    in-out property <bool> auto-check-updates: true;
+    in-out property <bool> update-checking: false;
     in-out property <bool> update-downloading: false;
+    in-out property <float> download-progress: 0.0;
+    in-out property <string> download-detail;
     in-out property <bool> show-update-modal: false;
     in-out property <bool> show-more-menu: false;
 
@@ -240,7 +244,7 @@ export component MainWindow inherits Window {
             title: "4 Persisted Fluent Themes + Windows DWM Sync",
             badge: "System / Light / Dark / Dark Blue",
             badge-tone: Tone.Accent,
-            body: "Click the gold sun icon in the top-right Command Bar (or pick directly from the More menu) to switch between System, Light, Dark, and Dark Blue. Both the native Windows titlebar and all controls synchronize immediately.",
+            body: "Click the crescent moon icon in the top-right Command Bar (or pick directly from the More menu) to switch between System, Light, Dark, and Dark Blue. Both the native Windows titlebar and all controls synchronize immediately.",
             example: "Dark Blue uses a deep slate-navy canvas (#0f172a) paired with #18233a cards and #007acc focus accents.",
         },
         {
@@ -280,6 +284,7 @@ export component MainWindow inherits Window {
     callback refresh-history();
     callback export-history-csv();
     callback check-for-updates();
+    callback auto-check-updates-toggled(bool);
     callback install-update();
     callback minimize-to-tray();
     callback quit-app();
@@ -424,14 +429,28 @@ export component MainWindow inherits Window {
                     }
 
                     CommandTabButton {
-                        label: "Help";
-                        icon: IconGlyph.Help;
-                        icon-tint: Palette.accent;
-                        active: root.active-tab == ActiveTab.Help;
-                        hint: "Where to find cloud API keys, local CLI quota paths, alerts & shortcuts (F1)";
+                        label: "Refresh";
+                        icon: IconGlyph.Refresh;
+                        enabled: !root.is-polling;
+                        hint: "Refresh all active providers (F5)";
                         clicked => {
-                            root.active-tab = ActiveTab.Help;
                             root.show-more-menu = false;
+                            root.refresh-all();
+                        }
+                        hovered(inside, h) => {
+                            root.command-hint = inside ? h : "";
+                        }
+                    }
+
+                    CommandTabButton {
+                        label: "Cancel";
+                        icon: IconGlyph.Close;
+                        tone: Tone.Danger;
+                        enabled: root.is-polling;
+                        hint: "Cancel the current refresh";
+                        clicked => {
+                            root.show-more-menu = false;
+                            root.cancel-refresh();
                         }
                         hovered(inside, h) => {
                             root.command-hint = inside ? h : "";
@@ -459,7 +478,7 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // Theme toggle (warm gold icon)
+                    // Theme toggle
                     CommandTabButton {
                         label: Palette.mode-label(Palette.mode);
                         icon: IconGlyph.Theme;
@@ -494,7 +513,7 @@ export component MainWindow inherits Window {
                         label: "";
                         icon: IconGlyph.Help;
                         icon-only: true;
-                        icon-tint: Palette.accent;
+                        icon-tint: Palette.drive;
                         hint: "Open in-app Help Guide (F1)";
                         clicked => {
                             root.show-more-menu = false;
@@ -509,7 +528,7 @@ export component MainWindow inherits Window {
 
             // =========================================================================
             // BAND 2: STATUS & PROGRESS STRIP (31px, bg)
-            // 138px x 5px Meter, status text, % + ETA, and Cancel button
+            // 138px x 5px meter, status text, percentage and ETA
             // =========================================================================
             Rectangle {
                 height: 31px;
@@ -528,7 +547,7 @@ export component MainWindow inherits Window {
                             x: 0px;
                             y: (parent.height - self.height) / 2;
                             width: 138px;
-                            progress: root.poll-progress;
+                            progress: root.update-downloading && !root.is-polling ? root.download-progress : root.poll-progress;
                             fill-color: root.is-polling ? Palette.accent : Palette.teal;
                         }
                     }
@@ -542,27 +561,14 @@ export component MainWindow inherits Window {
                         overflow: elide;
                     }
 
-                    if root.is-polling || root.progress-detail != "" : Text {
-                        text: root.progress-detail != "" ? root.progress-detail : (Math.round(root.poll-progress * 100) + "% · polling…");
+                    if root.is-polling || root.update-downloading || root.progress-detail != "" : Text {
+                        text: root.update-downloading && !root.is-polling ? root.download-detail : root.progress-detail;
                         color: Palette.fg;
                         font-size: 12px;
                         font-family: "Cascadia Mono";
                         vertical-alignment: center;
                     }
 
-                    if root.is-polling : Rectangle {
-                        width: cancel-btn.preferred-width;
-                        height: parent.height;
-
-                        cancel-btn := ActionButton {
-                            x: 0px;
-                            y: (parent.height - self.height) / 2;
-                            control-height: 23px;
-                            label: "Cancel";
-                            tone: Tone.Danger;
-                            clicked => { root.cancel-refresh(); }
-                        }
-                    }
                 }
             }
 
@@ -881,7 +887,7 @@ export component MainWindow inherits Window {
 
                                         // Column 2: Used (right-aligned)
                                         Rectangle {
-                                            width: 88px;
+                                            width: 112px;
                                             height: 28px;
                                             background: h2.has-hover ? Palette.surface-hover : transparent;
                                             border-radius: 3px;
@@ -905,7 +911,7 @@ export component MainWindow inherits Window {
 
                                         // Column 3: Limit (right-aligned)
                                         Rectangle {
-                                            width: 88px;
+                                            width: 118px;
                                             height: 28px;
                                             background: h3.has-hover ? Palette.surface-hover : transparent;
                                             border-radius: 3px;
@@ -1899,6 +1905,7 @@ export component MainWindow inherits Window {
                     icon: IconGlyph.Refresh;
                     has-icon: true;
                     primary: true;
+                    enabled: !root.is-polling;
                     clicked => {
                         root.show-more-menu = false;
                         root.refresh-all();
@@ -1906,8 +1913,8 @@ export component MainWindow inherits Window {
                 }
 
                 ActionButton {
-                    label: "Check for Updates / Release Notes";
-                    icon: IconGlyph.Update;
+                    label: "Release Notes";
+                    icon: IconGlyph.Notes;
                     has-icon: true;
                     tone: root.update-available ? Tone.Success : Tone.Neutral;
                     clicked => {
@@ -1915,6 +1922,12 @@ export component MainWindow inherits Window {
                         root.check-for-updates();
                         root.show-update-modal = true;
                     }
+                }
+
+                FluentCheckBox {
+                    label: "Auto-check updates";
+                    checked <=> root.auto-check-updates;
+                    toggled(value) => { root.auto-check-updates-toggled(value); }
                 }
 
                 Rectangle { height: 1px; background: Palette.border; }
@@ -2052,7 +2065,7 @@ export component MainWindow inherits Window {
                             Text {
                                 text: root.update-available ?
                                     ("Version " + root.latest-version + " is available (current: v" + root.current-version + ")") :
-                                    ("You are up to date (v" + root.current-version + ")");
+                                    ("Installed version: v" + root.current-version);
                                 color: root.update-available ? Palette.success : Palette.fg;
                                 font-size: 13px;
                                 font-weight: 650;
@@ -2069,10 +2082,10 @@ export component MainWindow inherits Window {
 
                         if root.update-available : ActionButton {
                             label: root.update-downloading ? "Installing..." : "Download & Install Update";
-                            icon: IconGlyph.Update;
+                            icon: IconGlyph.Download;
                             has-icon: true;
                             primary: true;
-                            enabled: !root.update-downloading;
+                            enabled: !root.update-downloading && !root.update-checking;
                             clicked => { root.install-update(); }
                         }
 
@@ -2080,8 +2093,23 @@ export component MainWindow inherits Window {
                             label: "Check Again";
                             icon: IconGlyph.Refresh;
                             has-icon: true;
+                            enabled: !root.update-checking;
                             clicked => { root.check-for-updates(); }
                         }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 7px;
+                    FluentIcon {
+                        glyph: IconGlyph.Settings;
+                        ink: Palette.muted;
+                    }
+                    FluentCheckBox {
+                        horizontal-stretch: 1;
+                        label: "Auto-check updates";
+                        checked <=> root.auto-check-updates;
+                        toggled(value) => { root.auto-check-updates-toggled(value); }
                     }
                 }
 

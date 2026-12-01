@@ -7,7 +7,7 @@ fn main() {
         res.set_icon("assets/LlmUsageBoard.ico");
         res.set("ProductName", "LLM Usage Board");
         res.set("FileDescription", "Live LLM Usage Desktop Board");
-        res.set("LegalCopyright", "MIT License (Slint Royalty-Free)");
+        res.set("LegalCopyright", "Copyright (c) 2026 Caspi7 — Elastic License 2.0 (ELv2)");
         if let Err(e) = res.compile() {
             println!("cargo:warning=winresource skipped: {e}");
         }

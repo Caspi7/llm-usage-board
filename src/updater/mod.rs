@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 const INSTALLER_ARGS: &[&str] = &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"];
+const CHECKSUM_MANIFEST_NAME: &str = "SHA256SUMS.txt";
+const MAX_CHECKSUM_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_SIDECAR_BYTES: usize = 4096;
 
 #[derive(Debug)]
@@ -221,21 +223,24 @@ impl GitHubUpdater {
     }
 
     async fn expected_checksum(&self, release: &Release, asset: &ReleaseAsset) -> Result<[u8; 32], UpdateError> {
+        let mut manifests = release.assets.iter().filter(|candidate| candidate.name == CHECKSUM_MANIFEST_NAME);
+        if let Some(manifest) = manifests.next() {
+            if manifests.next().is_some() {
+                return Err(UpdateError::InvalidChecksum);
+            }
+            let body = self.fetch_checksum_text(manifest, MAX_CHECKSUM_MANIFEST_BYTES).await?;
+            if let Some(digest) = checksum_manifest_entry(&body, &asset.name)? {
+                return Ok(digest);
+            }
+        }
         if let Some(digest) = &asset.digest {
             return decode_sha256(digest.strip_prefix("sha256:").ok_or(UpdateError::InvalidChecksum)?);
         }
         let sidecar_name = format!("{}.sha256", asset.name);
         let sidecar = release.assets.iter().find(|candidate| candidate.name == sidecar_name)
             .ok_or(UpdateError::MissingChecksum)?;
-        let mut response = self.client.get(self.asset_url(sidecar)?).send().await?.error_for_status()?;
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > MAX_SIDECAR_BYTES - body.len() {
-                return Err(UpdateError::InvalidChecksum);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let line = std::str::from_utf8(&body).map_err(|_| UpdateError::InvalidChecksum)?.trim();
+        let body = self.fetch_checksum_text(sidecar, MAX_SIDECAR_BYTES).await?;
+        let line = body.trim();
         if let Some((digest, name)) = line.split_once(char::is_whitespace) {
             let name = name.trim_start();
             if name.strip_prefix('*').unwrap_or(name) != asset.name {
@@ -246,6 +251,32 @@ impl GitHubUpdater {
             decode_sha256(line)
         }
     }
+
+    async fn fetch_checksum_text(&self, asset: &ReleaseAsset, max_bytes: usize) -> Result<String, UpdateError> {
+        let mut response = self.client.get(self.asset_url(asset)?).send().await?.error_for_status()?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > max_bytes - body.len() {
+                return Err(UpdateError::InvalidChecksum);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        String::from_utf8(body).map_err(|_| UpdateError::InvalidChecksum)
+    }
+}
+
+fn checksum_manifest_entry(body: &str, asset_name: &str) -> Result<Option<[u8; 32]>, UpdateError> {
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let mut matching_entries = body.lines().filter_map(|line| {
+        let (digest, name) = line.trim().split_once(char::is_whitespace)?;
+        let name = name.trim_start();
+        (name.strip_prefix('*').unwrap_or(name) == asset_name).then_some(digest)
+    });
+    let digest = matching_entries.next();
+    if matching_entries.next().is_some() {
+        return Err(UpdateError::InvalidChecksum);
+    }
+    digest.map(decode_sha256).transpose()
 }
 
 fn decode_sha256(text: &str) -> Result<[u8; 32], UpdateError> {
@@ -653,6 +684,69 @@ mod tests {
         serve_installer(&server, "setup-x64.exe").await;
         let installer = updater.download_installer(&release, Some("setup-x64.exe"), &scratch.0, |_| {}).await.unwrap();
         assert_eq!(std::fs::read(installer.path()).unwrap(), INSTALLER);
+    }
+
+    #[tokio::test]
+    async fn release_checksum_manifest_takes_precedence_over_asset_digest() {
+        let server = MockServer::start().await;
+        let updater = test_updater(&server);
+        let scratch = Scratch::new();
+        let name = "LlmUsageBoard_Setup_x64_1.3.0.exe";
+        let release = release(vec![
+            asset(&server, name, Some(format!("sha256:{}", digest(b"wrong"))), INSTALLER.len() as u64),
+            asset(&server, CHECKSUM_MANIFEST_NAME, None, 0),
+        ]);
+        let manifest = format!(
+            "\u{feff}{}  other.exe\r\n{} *{name}\r\n",
+            digest(b"another asset"),
+            digest(INSTALLER).to_uppercase(),
+        );
+        Mock::given(method("GET")).and(path(format!("/{CHECKSUM_MANIFEST_NAME}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(manifest))
+            .expect(1)
+            .mount(&server)
+            .await;
+        serve_installer(&server, name).await;
+
+        let installer = updater.download_installer(&release, None, &scratch.0, |_| {}).await.unwrap();
+        assert_eq!(std::fs::read(installer.path()).unwrap(), INSTALLER);
+    }
+
+    #[tokio::test]
+    async fn incorrect_manifest_checksum_does_not_fall_back_to_asset_digest() {
+        let server = MockServer::start().await;
+        let updater = test_updater(&server);
+        let scratch = Scratch::new();
+        let name = "setup.exe";
+        let release = release(vec![
+            asset(&server, name, Some(format!("sha256:{}", digest(INSTALLER))), INSTALLER.len() as u64),
+            asset(&server, CHECKSUM_MANIFEST_NAME, None, 0),
+        ]);
+        Mock::given(method("GET")).and(path(format!("/{CHECKSUM_MANIFEST_NAME}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!("{}  {name}\n", digest(b"wrong"))))
+            .expect(1)
+            .mount(&server)
+            .await;
+        serve_installer(&server, name).await;
+
+        assert!(matches!(
+            updater.download_installer(&release, None, &scratch.0, |_| {}).await,
+            Err(UpdateError::ChecksumMismatch { .. })
+        ));
+        scratch.assert_empty();
+    }
+
+    #[test]
+    fn manifest_requires_one_valid_checksum_for_the_exact_filename() {
+        let digest = digest(INSTALLER);
+        assert!(checksum_manifest_entry(&format!("{digest}  other-setup.exe"), "setup.exe").unwrap().is_none());
+        let duplicate = format!("{digest}  setup.exe\n{digest} *setup.exe");
+        for manifest in [
+            "bad  setup.exe",
+            &duplicate,
+        ] {
+            assert!(matches!(checksum_manifest_entry(manifest, "setup.exe"), Err(UpdateError::InvalidChecksum)));
+        }
     }
 
     #[tokio::test]

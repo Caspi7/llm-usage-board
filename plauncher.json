@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "llm-usage-board",
+  "name": "LLM Usage Board",
+  "description": "Windows 11 desktop dashboard and widget for LLM usage.",
+  "architecture": "x86_64",
+  "channel": "stable",
+  "icon_path": "assets/LlmUsageBoard.png",
+  "installer": {
+    "kind": "inno",
+    "app_id": "8D4F6E2A-9B31-4C7A-A123-7E4F5B8C9D01",
+    "asset_pattern": "LlmUsageBoard_Setup_x64_{version}.exe",
+    "checksum_asset": "SHA256SUMS.txt"
+  },
+  "executable": {
+    "file_name": "llm-usage-board.exe",
+    "registry_key": "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8D4F6E2A-9B31-4C7A-A123-7E4F5B8C9D01}_is1",
+    "install_dir_value": "InstallLocation"
+  }
+}
