@@ -7,10 +7,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GWLP_WNDPROC,
-    GetShellWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM,
+    CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
+    GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HWND_BOTTOM, IsIconic,
-    IsWindowVisible, SM_CXSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, WINDOWPOS, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_WINDOWPOSCHANGING, WNDPROC,
@@ -54,22 +55,12 @@ pub fn pin_to_desktop_bottom(hwnd_raw: isize) {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let widget_style = (ex_style | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
         if ex_style != widget_style {
-            // Explorer removes an existing taskbar button when the window is hidden in its old style.
-            if IsWindowVisible(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, widget_style as _);
         }
 
-        // Show Desktop can minimize eligible windows and raise the desktop above other windows.
-        // Shell ownership keeps the top-level widget above the desktop when that happens.
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         if style & WS_MINIMIZEBOX.0 != 0 {
             SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !WS_MINIMIZEBOX.0) as _);
-        }
-        let shell = GetShellWindow();
-        if !shell.0.is_null() && GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) as isize != shell.0 as isize {
-            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, shell.0 as _);
         }
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -167,6 +158,27 @@ pub fn default_widget_position(width: i32, _height: i32) -> (i32, i32) {
 
     let x = work_area.right.saturating_sub(MARGIN).saturating_sub(width.max(0));
     (x.max(work_area.left), work_area.top.saturating_add(MARGIN))
+}
+
+/// Returns true if a widget at `(x, y)` with `(width, height)` is visible within the virtual desktop.
+pub fn is_on_screen(x: i32, y: i32, width: i32, height: i32) -> bool {
+    // SAFETY: GetSystemMetrics has no preconditions.
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if vw <= 0 || vh <= 0 {
+        return x >= 0 && y >= 0 && x < 4000 && y < 4000;
+    }
+    let min_visible = 60;
+    x + width > vx + min_visible
+        && x < vx + vw - min_visible
+        && y + height > vy + min_visible
+        && y < vy + vh - min_visible
 }
 
 /// Initiates native Win32 caption dragging on a frameless widget window and returns its final position.

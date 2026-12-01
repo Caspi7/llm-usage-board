@@ -506,6 +506,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Timer::single_shot(Duration::from_millis(50), || {
         with_app_state(pin_and_position_widget);
     });
+    Timer::single_shot(Duration::from_millis(250), || {
+        with_app_state(pin_and_position_widget);
+    });
 
     Timer::single_shot(Duration::ZERO, || {
         with_app_state(|state_rc| {
@@ -2339,15 +2342,21 @@ fn set_status_strip(state: &AppState, text: &str, detail: Option<&str>) {
 }
 
 fn target_widget_position(settings: &AppSettings) -> (i32, i32) {
-    if let Some(pos) = settings.window_pos.filter(|p| p.x > -30_000 && p.y > -30_000) {
-        return (pos.x, pos.y);
-    }
     #[cfg(windows)]
     {
-        ui::desktop::default_widget_position(360, 420)
+        if let Some(pos) = settings
+            .window_pos
+            .filter(|p| ui::desktop::is_on_screen(p.x, p.y, 480, 220))
+        {
+            return (pos.x, pos.y);
+        }
+        ui::desktop::default_widget_position(500, 260)
     }
     #[cfg(not(windows))]
     {
+        if let Some(pos) = settings.window_pos.filter(|p| p.x > -30_000 && p.y > -30_000) {
+            return (pos.x, pos.y);
+        }
         (20, 20)
     }
 }
