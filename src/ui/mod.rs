@@ -498,32 +498,22 @@ pub fn generate_app_icon_rgba(size: u32) -> Vec<u8> {
                 continue;
             }
 
-            // Deep navy rounded squircle (#10334c)
-            let mut pixel = [0x10u8, 0x33u8, 0x4Cu8, 0xFFu8];
+            // Fluent blue rounded square (#0078d4)
+            let mut pixel = [0x00u8, 0x78u8, 0xD4u8, 0xFFu8];
 
-            // Three vertical cyan usage gauge bars (#5fc4e9 / #e6f7ff highlight)
+            // Three ascending pure-white usage bars (#ffffff)
             let bar_w = (s * 0.14).max(2.0);
             let b1_x = s * 0.22;
             let b2_x = s * 0.43;
             let b3_x = s * 0.64;
             let bottom = s * 0.78;
 
-            let in_bar1 = fx >= b1_x && fx <= b1_x + bar_w && fy >= s * 0.48 && fy <= bottom;
-            let in_bar2 = fx >= b2_x && fx <= b2_x + bar_w && fy >= s * 0.30 && fy <= bottom;
-            let in_bar3 = fx >= b3_x && fx <= b3_x + bar_w && fy >= s * 0.40 && fy <= bottom;
+            let in_bar1 = fx >= b1_x && fx <= b1_x + bar_w && fy >= s * 0.50 && fy <= bottom;
+            let in_bar2 = fx >= b2_x && fx <= b2_x + bar_w && fy >= s * 0.34 && fy <= bottom;
+            let in_bar3 = fx >= b3_x && fx <= b3_x + bar_w && fy >= s * 0.22 && fy <= bottom;
 
-            if in_bar1 || in_bar3 {
-                pixel = [0x5Fu8, 0xC4u8, 0xE9u8, 0xFFu8];
-            } else if in_bar2 {
-                pixel = [0xE6u8, 0xF7u8, 0xFFu8, 0xFFu8];
-            }
-
-            // Warm gold focal status dot (#ffd373) in upper-right quadrant
-            let dx = fx - s * 0.72;
-            let dy = fy - s * 0.26;
-            let dot_r = (s * 0.11).max(1.5);
-            if dx * dx + dy * dy <= dot_r * dot_r {
-                pixel = [0xFFu8, 0xD3u8, 0x73u8, 0xFFu8];
+            if in_bar1 || in_bar2 || in_bar3 {
+                pixel = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8];
             }
 
             rgba[idx..idx + 4].copy_from_slice(&pixel);

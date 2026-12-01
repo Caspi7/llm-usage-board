@@ -5,14 +5,16 @@ use std::collections::HashMap;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GWLP_WNDPROC,
-    GetShellWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HWND_BOTTOM,
-    IsIconic, IsWindowVisible, SM_CXSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, WINDOWPOS, WM_NCDESTROY, WM_WINDOWPOSCHANGING, WNDPROC, WS_CHILD,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
+    GetShellWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HWND_BOTTOM, IsIconic,
+    IsWindowVisible, SM_CXSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, WINDOWPOS, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_WINDOWPOSCHANGING, WNDPROC,
+    WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
 };
 #[cfg(target_pointer_width = "64")]
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW};
@@ -165,4 +167,38 @@ pub fn default_widget_position(width: i32, _height: i32) -> (i32, i32) {
 
     let x = work_area.right.saturating_sub(MARGIN).saturating_sub(width.max(0));
     (x.max(work_area.left), work_area.top.saturating_add(MARGIN))
+}
+
+/// Initiates native Win32 caption dragging on a frameless widget window and returns its final position.
+pub fn begin_native_drag(hwnd_raw: isize) -> Option<(i32, i32)> {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    let mut bounds = RECT::default();
+    // SAFETY: Win32 validates `hwnd` and `bounds` is writable.
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+        GetWindowRect(hwnd, &mut bounds)
+            .ok()
+            .map(|()| (bounds.left, bounds.top))
+    }
+}
+
+/// Initiates native Win32 edge/corner resizing on a frameless widget window.
+/// `edge`: 1=Left, 2=Right, 3=Top, 4=Bottom, 5=BottomRight, 6=BottomLeft.
+pub fn begin_native_resize(hwnd_raw: isize, edge: i32) {
+    let hit_test = match edge {
+        1 => HTLEFT,
+        2 => HTRIGHT,
+        3 => HTTOP,
+        4 => HTBOTTOM,
+        5 => HTBOTTOMRIGHT,
+        6 => HTBOTTOMLEFT,
+        _ => return,
+    };
+    let hwnd = HWND(hwnd_raw as *mut _);
+    // SAFETY: Win32 validates `hwnd`.
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(hit_test as usize), LPARAM(0));
+    }
 }

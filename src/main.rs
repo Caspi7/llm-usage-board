@@ -878,6 +878,37 @@ fn wire_widget_callbacks(
     state: &Rc<RefCell<AppState>>,
     tray_available: bool,
 ) {
+    widget.on_begin_drag({
+        let state = Rc::clone(state);
+        move || {
+            let hwnd = {
+                let mut st = state.borrow_mut();
+                resolve_widget_hwnd(&mut st)
+            };
+            if let Some(hwnd) = hwnd
+                && let Some(pos) = ui::desktop::begin_native_drag(hwnd)
+            {
+                let mut st = state.borrow_mut();
+                st.settings.window_pos = Some(WindowPosition { x: pos.0, y: pos.1 });
+                st.window_pos_dirty = true;
+                schedule_window_pos_save(&mut st);
+            }
+        }
+    });
+
+    widget.on_begin_resize({
+        let state = Rc::clone(state);
+        move |edge| {
+            let hwnd = {
+                let mut st = state.borrow_mut();
+                resolve_widget_hwnd(&mut st)
+            };
+            if let Some(hwnd) = hwnd {
+                ui::desktop::begin_native_resize(hwnd, edge);
+            }
+        }
+    });
+
     widget.on_drag_delta({
         let state = Rc::clone(state);
         move |dx, dy| {

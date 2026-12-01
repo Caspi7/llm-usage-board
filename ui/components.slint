@@ -701,56 +701,35 @@ export component AppLogo inherits Rectangle {
 
     width: root.size;
     height: root.size;
-    border-radius: root.size * 0.22;
-    background: #10334c;
+    border-radius: root.size * 0.20;
+    background: #0078d4;
     clip: true;
 
-    // Three cyan/ice usage gauge bars (congruent with FI & Antigravity Sync palette)
+    // Three pure white usage bars (congruent with recent File Inventory & Sync icons)
     Rectangle {
-        x: root.size * 0.23;
-        y: root.size * 0.50;
+        x: root.size * 0.22;
+        y: root.size * 0.52;
         width: root.size * 0.13;
-        height: root.size * 0.25;
+        height: root.size * 0.24;
         border-radius: root.size * 0.04;
-        background: #5fc4e9;
+        background: #ffffff;
     }
 
     Rectangle {
-        x: root.size * 0.43;
-        y: root.size * 0.34;
+        x: root.size * 0.435;
+        y: root.size * 0.35;
         width: root.size * 0.13;
         height: root.size * 0.41;
         border-radius: root.size * 0.04;
-        background: #e6f7ff;
+        background: #ffffff;
     }
 
     Rectangle {
-        x: root.size * 0.63;
-        y: root.size * 0.23;
+        x: root.size * 0.65;
+        y: root.size * 0.24;
         width: root.size * 0.13;
         height: root.size * 0.52;
         border-radius: root.size * 0.04;
-        background: #5fc4e9;
-    }
-
-    // Warm gold live token spark badge
-    Rectangle {
-        x: root.size * 0.56;
-        y: root.size * 0.56;
-        width: root.size * 0.30;
-        height: root.size * 0.30;
-        border-radius: self.width / 2;
-        background: #10334c;
-
-        Path {
-            x: 0px;
-            y: 0px;
-            width: parent.width;
-            height: parent.height;
-            viewbox-width: 16;
-            viewbox-height: 16;
-            commands: "M8 2 L9.6 6.4 L14 8 L9.6 9.6 L8 14 L6.4 9.6 L2 8 L6.4 6.4 Z";
-            fill: #ffd373;
-        }
+        background: #ffffff;
     }
 }
