@@ -1,0 +1,1153 @@
+//! Slint UI state models, Windows DWM titlebar theme sync, and system tray controller.
+
+use std::fmt;
+
+use chrono::{DateTime, Utc};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle};
+use serde::{Deserialize, Serialize};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::alerts::format_reset_countdown;
+use crate::core::{ProviderId, ProviderOrigin, UsageSnapshot, UsageStatus};
+use crate::storage::SparklinePoint;
+
+/// Persisted 4-mode Fluent UI theme selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+    DarkBlue,
+}
+
+impl UiThemeMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::DarkBlue => "dark-blue",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            "dark-blue" | "darkblue" | "dark_blue" => Self::DarkBlue,
+            _ => Self::System,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+            Self::DarkBlue => "Dark Blue",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::DarkBlue,
+            Self::DarkBlue => Self::System,
+        }
+    }
+
+    pub const fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark | Self::DarkBlue => true,
+        }
+    }
+
+    /// Exact DWM caption, border, and text colors derived from `fluent-desktop-ui` tokens.
+    pub const fn dwm_colors(self, system_dark: bool) -> DwmColors {
+        match self {
+            Self::DarkBlue => DwmColors {
+                immersive_dark: true,
+                caption_rgb: 0x14_1F_34, // header-bg Dark Blue
+                border_rgb: 0x33_41_5C,  // border Dark Blue
+                text_rgb: 0xE2_E8_F0,    // fg Dark Blue
+            },
+            Self::Dark => DwmColors {
+                immersive_dark: true,
+                caption_rgb: 0x26_26_2A, // header-bg Dark
+                border_rgb: 0x44_44_4B,  // border Dark
+                text_rgb: 0xF4_F4_F6,    // fg Dark
+            },
+            Self::Light => DwmColors {
+                immersive_dark: false,
+                caption_rgb: 0xF6_F7_FA, // header-bg Light
+                border_rgb: 0xD6_D8_E0,  // border Light
+                text_rgb: 0x18_18_1B,    // fg Light
+            },
+            Self::System => {
+                if system_dark {
+                    Self::Dark.dwm_colors(true)
+                } else {
+                    Self::Light.dwm_colors(false)
+                }
+            }
+        }
+    }
+}
+
+/// DWM window chrome color specification for a resolved theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DwmColors {
+    pub immersive_dark: bool,
+    pub caption_rgb: u32,
+    pub border_rgb: u32,
+    pub text_rgb: u32,
+}
+
+impl DwmColors {
+    /// Converts `0xRRGGBB` into Win32 `COLORREF` (`0x00BBGGRR`).
+    pub const fn rgb_to_colorref(rgb: u32) -> u32 {
+        let r = (rgb >> 16) & 0xFF;
+        let g = (rgb >> 8) & 0xFF;
+        let b = rgb & 0xFF;
+        (b << 16) | (g << 8) | r
+    }
+}
+
+/// Errors produced by UI platform integration (DWM titlebar or system tray).
+#[derive(Debug)]
+pub enum UiError {
+    UnsupportedWindowHandle,
+    HandleError(String),
+    DwmError(String),
+    TrayError(String),
+}
+
+impl fmt::Display for UiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedWindowHandle => write!(f, "window handle is not a Win32 HWND"),
+            Self::HandleError(msg) => write!(f, "failed to access window handle: {msg}"),
+            Self::DwmError(msg) => write!(f, "DWM attribute update failed: {msg}"),
+            Self::TrayError(msg) => write!(f, "system tray error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for UiError {}
+
+/// Extracts a raw Win32 `HWND` value from any `raw_window_handle::HasWindowHandle` implementor.
+pub fn extract_win32_hwnd(handle: &impl HasWindowHandle) -> Result<isize, UiError> {
+    let borrowed = handle
+        .window_handle()
+        .map_err(|err| UiError::HandleError(err.to_string()))?;
+    extract_hwnd_from_raw(borrowed.as_raw())
+}
+
+/// Extracts a raw Win32 `HWND` value from a `RawWindowHandle`.
+pub fn extract_hwnd_from_raw(raw: RawWindowHandle) -> Result<isize, UiError> {
+    match raw {
+        RawWindowHandle::Win32(win32) => Ok(win32.hwnd.get()),
+        _ => Err(UiError::UnsupportedWindowHandle),
+    }
+}
+
+/// Synchronizes Windows 11 DWM dark mode, caption, border, and text colors using `HasWindowHandle`.
+pub fn apply_dwm_theme_to_handle(
+    handle: &impl HasWindowHandle,
+    mode: UiThemeMode,
+    system_dark: bool,
+) -> Result<(), UiError> {
+    let hwnd = extract_win32_hwnd(handle)?;
+    apply_dwm_theme_hwnd(hwnd, mode, system_dark)
+}
+
+/// Synchronizes Windows 11 DWM chrome colors using a `RawWindowHandle`.
+pub fn apply_dwm_theme_raw(
+    raw: RawWindowHandle,
+    mode: UiThemeMode,
+    system_dark: bool,
+) -> Result<(), UiError> {
+    let hwnd = extract_hwnd_from_raw(raw)?;
+    apply_dwm_theme_hwnd(hwnd, mode, system_dark)
+}
+
+/// Synchronizes Windows 11 DWM titlebar attributes directly for a Win32 `HWND`.
+#[cfg(windows)]
+pub fn apply_dwm_theme_hwnd(
+    hwnd_raw: isize,
+    mode: UiThemeMode,
+    system_dark: bool,
+) -> Result<(), UiError> {
+    use core::mem::size_of;
+    use windows::Win32::Foundation::{BOOL, COLORREF, HWND};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DwmSetWindowAttribute,
+    };
+
+    if hwnd_raw == 0 {
+        return Err(UiError::UnsupportedWindowHandle);
+    }
+
+    let colors = mode.dwm_colors(system_dark);
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    let dark_mode = BOOL::from(colors.immersive_dark);
+    let caption = COLORREF(DwmColors::rgb_to_colorref(colors.caption_rgb));
+    let border = COLORREF(DwmColors::rgb_to_colorref(colors.border_rgb));
+    let text = COLORREF(DwmColors::rgb_to_colorref(colors.text_rgb));
+
+    // SAFETY: `hwnd` is a valid Win32 window handle and each attribute pointer/size matches the Win32 DWM ABI.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode as *const BOOL).cast(),
+            size_of::<BOOL>() as u32,
+        )
+        .map_err(|err| UiError::DwmError(err.to_string()))?;
+
+        // Caption, border, and text color attributes require Windows 11 22H2+; ignore unsupported older builds.
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border as *const COLORREF).cast(),
+            size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption as *const COLORREF).cast(),
+            size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text as *const COLORREF).cast(),
+            size_of::<COLORREF>() as u32,
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn apply_dwm_theme_hwnd(
+    _hwnd_raw: isize,
+    _mode: UiThemeMode,
+    _system_dark: bool,
+) -> Result<(), UiError> {
+    Ok(())
+}
+
+/// Discovers the top-level Win32 window created on the current UI thread as a `Win32WindowHandle`.
+#[cfg(windows)]
+pub fn find_current_thread_window() -> Option<Win32WindowHandle> {
+    use core::num::NonZeroIsize;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible};
+
+    #[derive(Default)]
+    struct SearchState {
+        visible: isize,
+        any: isize,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if hwnd.0.is_null() {
+            return BOOL(1);
+        }
+        // SAFETY: `lparam` points to stack-allocated `SearchState` for the duration of `EnumThreadWindows`.
+        let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
+        let raw = hwnd.0 as isize;
+        if state.any == 0 {
+            state.any = raw;
+        }
+        // SAFETY: `hwnd` is a valid enumerated window handle from `EnumThreadWindows`.
+        if unsafe { IsWindowVisible(hwnd).as_bool() } {
+            state.visible = raw;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut state = SearchState::default();
+    let tid = unsafe { GetCurrentThreadId() };
+    let lparam = LPARAM((&mut state as *mut SearchState) as isize);
+    unsafe {
+        let _ = EnumThreadWindows(tid, Some(enum_proc), lparam);
+    }
+
+    let chosen = if state.visible != 0 { state.visible } else { state.any };
+    NonZeroIsize::new(chosen).map(Win32WindowHandle::new)
+}
+
+#[cfg(not(windows))]
+pub fn find_current_thread_window() -> Option<Win32WindowHandle> {
+    None
+}
+
+/// Finds the current UI thread's Win32 window and applies DWM theme colors to it.
+pub fn sync_current_thread_window_dwm(
+    mode: UiThemeMode,
+    system_dark: bool,
+) -> Result<(), UiError> {
+    let win32 = find_current_thread_window().ok_or(UiError::UnsupportedWindowHandle)?;
+    apply_dwm_theme_raw(RawWindowHandle::Win32(win32), mode, system_dark)
+}
+
+/// Restores and focuses the current UI thread's main window (for tray activation).
+#[cfg(windows)]
+pub fn show_current_thread_window() -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
+
+    let Some(win32) = find_current_thread_window() else {
+        return false;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn show_current_thread_window() -> bool {
+    false
+}
+
+/// Hides the current UI thread's main window to the system tray.
+#[cfg(windows)]
+pub fn hide_current_thread_window() -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+
+    let Some(win32) = find_current_thread_window() else {
+        return false;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn hide_current_thread_window() -> bool {
+    false
+}
+
+/// Detects Windows OS dark-mode preference (`AppsUseLightTheme == 0`) without flashing a console.
+#[cfg(windows)]
+pub fn detect_system_dark_mode() -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "/v",
+            "AppsUseLightTheme",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let Ok(output) = output else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.contains("0x0") && !stdout.contains("0x1")
+}
+
+#[cfg(not(windows))]
+pub fn detect_system_dark_mode() -> bool {
+    false
+}
+
+/// User-triggered actions originating from the Windows notification area icon or context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayCommand {
+    ShowWindow,
+    RefreshAll,
+    OpenProviders,
+    Exit,
+}
+
+/// System tray controller owning the `tray-icon` handle and context menu item IDs.
+pub struct TrayController {
+    tray_icon: TrayIcon,
+    show_id: MenuId,
+    refresh_id: MenuId,
+    providers_id: MenuId,
+    exit_id: MenuId,
+}
+
+impl TrayController {
+    /// Creates a Windows system tray icon with menu items and the Fluent navy/cyan/gold app glyph.
+    pub fn new(tooltip: &str) -> Result<Self, UiError> {
+        let show_item = MenuItem::new("Show LLM Usage Board", true, None);
+        let refresh_item = MenuItem::new("Refresh Now", true, None);
+        let providers_item = MenuItem::new("Configure Providers", true, None);
+        let exit_item = MenuItem::new("Exit", true, None);
+
+        let show_id = show_item.id().clone();
+        let refresh_id = refresh_item.id().clone();
+        let providers_id = providers_item.id().clone();
+        let exit_id = exit_item.id().clone();
+
+        let separator = PredefinedMenuItem::separator();
+        let menu = Menu::with_items(&[
+            &show_item,
+            &refresh_item,
+            &providers_item,
+            &separator,
+            &exit_item,
+        ])
+        .map_err(|err| UiError::TrayError(err.to_string()))?;
+
+        let icon = build_tray_app_icon(32)?;
+        let tray_icon = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_tooltip(tooltip)
+            .with_icon(icon)
+            .build()
+            .map_err(|err| UiError::TrayError(err.to_string()))?;
+
+        Ok(Self {
+            tray_icon,
+            show_id,
+            refresh_id,
+            providers_id,
+            exit_id,
+        })
+    }
+
+    pub fn set_tooltip(&self, tooltip: &str) -> Result<(), UiError> {
+        self.tray_icon
+            .set_tooltip(Some(tooltip))
+            .map_err(|err| UiError::TrayError(err.to_string()))
+    }
+
+    /// Drains pending tray icon and context menu events without blocking the UI thread.
+    pub fn poll_events(&self) -> Vec<TrayCommand> {
+        let mut commands = Vec::new();
+
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            match event {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    commands.push(TrayCommand::ShowWindow);
+                }
+                _ => {}
+            }
+        }
+
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if event.id == self.show_id {
+                commands.push(TrayCommand::ShowWindow);
+            } else if event.id == self.refresh_id {
+                commands.push(TrayCommand::RefreshAll);
+            } else if event.id == self.providers_id {
+                commands.push(TrayCommand::OpenProviders);
+            } else if event.id == self.exit_id {
+                commands.push(TrayCommand::Exit);
+            }
+        }
+
+        commands
+    }
+}
+
+/// Generates a crisp RGBA square app icon matching the Fluent navy/cyan/gold design tokens.
+pub fn generate_app_icon_rgba(size: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let s = size as f32;
+    let margin = (s * 0.06).max(1.0);
+    let corner_r = s * 0.22;
+
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let idx = ((y * size + x) * 4) as usize;
+
+            if !inside_rounded_box(fx, fy, margin, margin, s - margin * 2.0, s - margin * 2.0, corner_r) {
+                continue;
+            }
+
+            // Deep navy rounded squircle (#10334c)
+            let mut pixel = [0x10u8, 0x33u8, 0x4Cu8, 0xFFu8];
+
+            // Three vertical cyan usage gauge bars (#5fc4e9 / #e6f7ff highlight)
+            let bar_w = (s * 0.14).max(2.0);
+            let b1_x = s * 0.22;
+            let b2_x = s * 0.43;
+            let b3_x = s * 0.64;
+            let bottom = s * 0.78;
+
+            let in_bar1 = fx >= b1_x && fx <= b1_x + bar_w && fy >= s * 0.48 && fy <= bottom;
+            let in_bar2 = fx >= b2_x && fx <= b2_x + bar_w && fy >= s * 0.30 && fy <= bottom;
+            let in_bar3 = fx >= b3_x && fx <= b3_x + bar_w && fy >= s * 0.40 && fy <= bottom;
+
+            if in_bar1 || in_bar3 {
+                pixel = [0x5Fu8, 0xC4u8, 0xE9u8, 0xFFu8];
+            } else if in_bar2 {
+                pixel = [0xE6u8, 0xF7u8, 0xFFu8, 0xFFu8];
+            }
+
+            // Warm gold focal status dot (#ffd373) in upper-right quadrant
+            let dx = fx - s * 0.72;
+            let dy = fy - s * 0.26;
+            let dot_r = (s * 0.11).max(1.5);
+            if dx * dx + dy * dy <= dot_r * dot_r {
+                pixel = [0xFFu8, 0xD3u8, 0x73u8, 0xFFu8];
+            }
+
+            rgba[idx..idx + 4].copy_from_slice(&pixel);
+        }
+    }
+
+    rgba
+}
+
+fn inside_rounded_box(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> bool {
+    if px < x || px > x + w || py < y || py > y + h {
+        return false;
+    }
+    let cx = if px < x + r {
+        x + r
+    } else if px > x + w - r {
+        x + w - r
+    } else {
+        return true;
+    };
+    let cy = if py < y + r {
+        y + r
+    } else if py > y + h - r {
+        y + h - r
+    } else {
+        return true;
+    };
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy <= r * r
+}
+
+fn build_tray_app_icon(size: u32) -> Result<Icon, UiError> {
+    let rgba = generate_app_icon_rgba(size);
+    Icon::from_rgba(rgba, size, size).map_err(|err| UiError::TrayError(err.to_string()))
+}
+
+// =============================================================================
+// CLEAN UI STATE DATA STRUCTS & CALLBACK TYPES FOR src/main.rs
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiTab {
+    #[default]
+    Board,
+    Providers,
+    History,
+    Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiTone {
+    #[default]
+    Neutral,
+    Primary,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Drive,
+    Imported,
+    Teal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiSortColumn {
+    #[default]
+    Provider,
+    ModelTier,
+    Used,
+    Limit,
+    BurnRate,
+    Reset,
+    Status,
+}
+
+/// Stable string key matching `ui/app.slint` sidebar, board, and provider entries.
+pub const fn provider_slug(id: ProviderId) -> &'static str {
+    match id {
+        ProviderId::CodexLocal => "codex",
+        ProviderId::AntigravityLocal => "antigravity",
+        ProviderId::OpenAI => "openai",
+        ProviderId::Anthropic => "anthropic",
+        ProviderId::Gemini => "gemini",
+        ProviderId::OpenRouter => "openrouter",
+        ProviderId::XAI => "xai",
+        ProviderId::DeepSeek => "deepseek",
+        ProviderId::Mistral => "mistral",
+        ProviderId::Groq => "groq",
+        ProviderId::GitHubModels => "github-models",
+    }
+}
+
+pub fn parse_provider_slug(slug: &str) -> Option<ProviderId> {
+    match slug.trim().to_ascii_lowercase().as_str() {
+        "codex" | "codex-cli" => Some(ProviderId::CodexLocal),
+        "antigravity" => Some(ProviderId::AntigravityLocal),
+        "openai" => Some(ProviderId::OpenAI),
+        "anthropic" => Some(ProviderId::Anthropic),
+        "gemini" => Some(ProviderId::Gemini),
+        "openrouter" => Some(ProviderId::OpenRouter),
+        "xai" => Some(ProviderId::XAI),
+        "deepseek" => Some(ProviderId::DeepSeek),
+        "mistral" => Some(ProviderId::Mistral),
+        "groq" => Some(ProviderId::Groq),
+        "github-models" | "github_models" | "github" => Some(ProviderId::GitHubModels),
+        _ => None,
+    }
+}
+
+pub const CLOUD_PROVIDERS_ORDERED: [ProviderId; 9] = [
+    ProviderId::OpenAI,
+    ProviderId::Anthropic,
+    ProviderId::Gemini,
+    ProviderId::OpenRouter,
+    ProviderId::XAI,
+    ProviderId::DeepSeek,
+    ProviderId::Mistral,
+    ProviderId::Groq,
+    ProviderId::GitHubModels,
+];
+
+pub const LOCAL_PROVIDERS_ORDERED: [ProviderId; 2] = [
+    ProviderId::CodexLocal,
+    ProviderId::AntigravityLocal,
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiSidebarProvider {
+    pub id: String,
+    pub name: String,
+    pub origin: ProviderOrigin,
+    pub enabled: bool,
+    pub connected: bool,
+    pub status_text: String,
+    pub status_tone: UiTone,
+    pub summary_badge: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiBoardRow {
+    pub provider_id: ProviderId,
+    pub id: String,
+    pub provider: String,
+    pub origin: ProviderOrigin,
+    pub model_tier: String,
+    pub used_value: f64,
+    pub used_text: String,
+    pub limit_value: f64,
+    pub limit_text: String,
+    pub used_ratio: f32,
+    pub burn_rate_value: f64,
+    pub burn_rate_text: String,
+    pub reset_seconds: i64,
+    pub reset_text: String,
+    pub status_rank: u8,
+    pub status_text: String,
+    pub status_tone: UiTone,
+    pub sparkline: Vec<f32>,
+    pub sparkline_summary: String,
+}
+
+impl UiBoardRow {
+    /// Builds a sortable Board row from a live `UsageSnapshot` if the provider is active/configured.
+    pub fn from_snapshot(
+        snapshot: &UsageSnapshot,
+        burn_per_hour: Option<f64>,
+        sparkline: Vec<f32>,
+        now: DateTime<Utc>,
+    ) -> Option<Self> {
+        if snapshot.status == UsageStatus::Unconfigured {
+            return None;
+        }
+
+        let primary = snapshot.limits.first();
+        let (used_value, limit_value, used_ratio, used_text, limit_text, model_tier, reset_seconds, reset_text) =
+            if let Some(limit) = primary {
+                let cap = limit.limit.unwrap_or(0.0);
+                let rem = limit.remaining.unwrap_or(0.0);
+                let used = if cap > 0.0 { (cap - rem).max(0.0) } else { 0.0 };
+                let ratio = if cap > 0.0 {
+                    (used / cap).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let reset_secs = limit
+                    .reset_at
+                    .map(|dt| (dt - now).num_seconds())
+                    .unwrap_or(i64::MAX);
+                let reset = format_reset_countdown(limit.reset_at, now);
+                (
+                    used,
+                    cap,
+                    ratio,
+                    format_metric(used, &limit.unit),
+                    if cap > 0.0 {
+                        format_metric(cap, &limit.unit)
+                    } else {
+                        "—".into()
+                    },
+                    limit.name.clone(),
+                    reset_secs,
+                    reset,
+                )
+            } else {
+                let tier = snapshot
+                    .models_returned
+                    .map(|n| format!("{n} models"))
+                    .unwrap_or_else(|| match snapshot.origin {
+                        ProviderOrigin::LocalCli => "Local session".into(),
+                        ProviderOrigin::CloudApi => "API ready".into(),
+                    });
+                (
+                    0.0,
+                    0.0,
+                    0.0,
+                    "—".into(),
+                    "—".into(),
+                    tier,
+                    i64::MAX,
+                    snapshot
+                        .retry_after
+                        .map(|d| format!("{}s", d.as_secs()))
+                        .unwrap_or_else(|| "—".into()),
+                )
+            };
+
+        let burn_val = burn_per_hour.unwrap_or(0.0);
+        let burn_rate_text = match burn_per_hour {
+            Some(rate) if rate > 0.0 => format!("{rate:.1}/h"),
+            _ => "0.0/h".into(),
+        };
+
+        let (status_rank, status_text, status_tone) = match snapshot.status {
+            UsageStatus::Online => (0, "Online".into(), UiTone::Success),
+            UsageStatus::NearLimit => (1, "Near Limit".into(), UiTone::Warning),
+            UsageStatus::RateLimited => (2, "Rate Limited".into(), UiTone::Danger),
+            UsageStatus::Error => (3, "Error".into(), UiTone::Danger),
+            UsageStatus::Unconfigured => (4, "Not Set".into(), UiTone::Neutral),
+        };
+
+        Some(Self {
+            provider_id: snapshot.provider_id,
+            id: provider_slug(snapshot.provider_id).into(),
+            provider: snapshot.provider_id.display_name().into(),
+            origin: snapshot.origin,
+            model_tier,
+            used_value,
+            used_text,
+            limit_value,
+            limit_text,
+            used_ratio,
+            burn_rate_value: burn_val,
+            burn_rate_text,
+            reset_seconds,
+            reset_text,
+            status_rank,
+            status_text,
+            status_tone,
+            sparkline,
+            sparkline_summary: snapshot.message.clone().unwrap_or_default(),
+        })
+    }
+}
+
+fn format_metric(value: f64, unit: &str) -> String {
+    match unit {
+        "usd" | "USD" | "credits" => format!("${value:.2}"),
+        "percent" | "%" => format!("{value:.0}%"),
+        _ if value >= 1_000_000.0 => format!("{:.2}M", value / 1_000_000.0),
+        _ if value >= 1_000.0 => format!("{:.1}k", value / 1_000.0),
+        _ => format!("{value:.0}"),
+    }
+}
+
+/// Masks a raw secret key for safe display in UI models (`sk-a••••1234`).
+pub fn mask_api_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".into();
+    }
+    let prefix: String = chars.iter().take(4).collect();
+    let suffix: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{prefix}••••••••{suffix}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiCloudKeyConfig {
+    pub provider_id: ProviderId,
+    pub id: String,
+    pub name: String,
+    pub env_hint: String,
+    pub key_prefix_hint: String,
+    pub masked_key: String,
+    pub has_saved_key: bool,
+    pub enabled: bool,
+    pub status_text: String,
+    pub status_tone: UiTone,
+    pub last_tested: String,
+}
+
+/// Returns default UI configuration entries for all 9 Cloud API providers.
+pub fn default_cloud_provider_configs() -> Vec<UiCloudKeyConfig> {
+    CLOUD_PROVIDERS_ORDERED
+        .into_iter()
+        .map(|provider_id| {
+            let (env_hint, prefix_hint) = match provider_id {
+                ProviderId::OpenAI => ("OPENAI_API_KEY", "sk-... or sk-proj-..."),
+                ProviderId::Anthropic => ("ANTHROPIC_API_KEY", "sk-ant-..."),
+                ProviderId::Gemini => ("GEMINI_API_KEY", "AIza..."),
+                ProviderId::OpenRouter => ("OPENROUTER_API_KEY", "sk-or-v1-..."),
+                ProviderId::XAI => ("XAI_API_KEY", "xai-..."),
+                ProviderId::DeepSeek => ("DEEPSEEK_API_KEY", "sk-..."),
+                ProviderId::Mistral => ("MISTRAL_API_KEY", "mistral key"),
+                ProviderId::Groq => ("GROQ_API_KEY", "gsk_..."),
+                ProviderId::GitHubModels => ("GITHUB_TOKEN", "ghp_... or github_pat_..."),
+                _ => ("", ""),
+            };
+            UiCloudKeyConfig {
+                provider_id,
+                id: provider_slug(provider_id).into(),
+                name: provider_id.display_name().into(),
+                env_hint: env_hint.into(),
+                key_prefix_hint: prefix_hint.into(),
+                masked_key: String::new(),
+                has_saved_key: false,
+                enabled: false,
+                status_text: "Not Set".into(),
+                status_tone: UiTone::Neutral,
+                last_tested: "Never tested".into(),
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiLocalCliConfig {
+    pub provider_id: ProviderId,
+    pub id: String,
+    pub name: String,
+    pub path_hint: String,
+    pub auto_detect: bool,
+    pub detected: bool,
+    pub status_text: String,
+    pub status_tone: UiTone,
+    pub detected_detail: String,
+}
+
+/// Returns default UI configuration entries for the local CLI monitors.
+pub fn default_local_cli_configs() -> Vec<UiLocalCliConfig> {
+    LOCAL_PROVIDERS_ORDERED
+        .into_iter()
+        .map(|provider_id| {
+            let (path_hint, detail) = match provider_id {
+                ProviderId::CodexLocal => (
+                    "~/.codex/ · %CODEX_HOME% · ~/.cache/codex-runtimes/",
+                    "Auto-detects local Codex CLI auth & session usage windows",
+                ),
+                ProviderId::AntigravityLocal => (
+                    "~/.gemini/antigravity/",
+                    "Auto-detects local Antigravity quota state",
+                ),
+                _ => ("", ""),
+            };
+            UiLocalCliConfig {
+                provider_id,
+                id: provider_slug(provider_id).into(),
+                name: provider_id.display_name().into(),
+                path_hint: path_hint.into(),
+                auto_detect: true,
+                detected: false,
+                status_text: "Pending Scan".into(),
+                status_tone: UiTone::Drive,
+                detected_detail: detail.into(),
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiHistorySeries {
+    pub provider_id: ProviderId,
+    pub id: String,
+    pub provider: String,
+    pub origin: ProviderOrigin,
+    pub range_24h_total: String,
+    pub range_7d_total: String,
+    pub peak_burn: String,
+    pub avg_burn: String,
+    pub bars_24h: Vec<f32>,
+    pub bars_7d: Vec<f32>,
+    pub status_tone: UiTone,
+}
+
+impl UiHistorySeries {
+    /// Normalizes 24h and 7d SQLite `SparklinePoint` series into `0.0..=1.0` sparkline bar heights.
+    pub fn from_sparklines(
+        provider_id: ProviderId,
+        points_24h: &[SparklinePoint],
+        points_7d: &[SparklinePoint],
+        peak_burn: f64,
+        avg_burn: f64,
+        status_tone: UiTone,
+    ) -> Self {
+        let total_24h = points_24h.last().map(|p| p.used).unwrap_or(0.0);
+        let total_7d = points_7d.last().map(|p| p.used).unwrap_or(0.0);
+        Self {
+            provider_id,
+            id: provider_slug(provider_id).into(),
+            provider: provider_id.display_name().into(),
+            origin: provider_id.origin(),
+            range_24h_total: format_metric(total_24h, ""),
+            range_7d_total: format_metric(total_7d, ""),
+            peak_burn: format!("{peak_burn:.1}/h"),
+            avg_burn: format!("{avg_burn:.1}/h"),
+            bars_24h: normalize_sparkline_bars(points_24h, 24),
+            bars_7d: normalize_sparkline_bars(points_7d, 14),
+            status_tone,
+        }
+    }
+}
+
+/// Normalizes a slice of `SparklinePoint` readings into fixed-bucket `0.0..=1.0` bar heights.
+pub fn normalize_sparkline_bars(points: &[SparklinePoint], buckets: usize) -> Vec<f32> {
+    if buckets == 0 || points.is_empty() {
+        return vec![0.08; buckets];
+    }
+
+    let values: Vec<f64> = points
+        .iter()
+        .map(|p| {
+            if p.limit > 0.0 {
+                (p.used / p.limit).clamp(0.0, 1.0)
+            } else {
+                p.used.max(0.0)
+            }
+        })
+        .collect();
+
+    let max_val = values
+        .iter()
+        .copied()
+        .fold(0.0f64, f64::max)
+        .max(1e-6);
+
+    (0..buckets)
+        .map(|idx| {
+            let start = idx * values.len() / buckets;
+            let end = ((idx + 1) * values.len() / buckets).max(start + 1).min(values.len());
+            let slice = &values[start..end];
+            let avg = slice.iter().sum::<f64>() / slice.len() as f64;
+            (avg / max_val).clamp(0.08, 1.0) as f32
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UiStatusStrip {
+    pub is_polling: bool,
+    pub progress: f32,
+    pub status_text: String,
+    pub progress_detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiUpdateState {
+    pub update_available: bool,
+    pub current_version: String,
+    pub latest_version: String,
+    pub sha256_summary: String,
+    pub release_notes: String,
+    pub downloading: bool,
+}
+
+impl Default for UiUpdateState {
+    fn default() -> Self {
+        Self {
+            update_available: false,
+            current_version: env!("CARGO_PKG_VERSION").into(),
+            latest_version: env!("CARGO_PKG_VERSION").into(),
+            sha256_summary: "SHA-256 verified against GitHub Release manifest".into(),
+            release_notes: String::new(),
+            downloading: false,
+        }
+    }
+}
+
+/// Complete UI state snapshot pushed from application state to the Slint `MainWindow`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiStateSnapshot {
+    pub theme: UiThemeMode,
+    pub system_dark: bool,
+    pub active_tab: UiTab,
+    pub status: UiStatusStrip,
+    pub sidebar_local: Vec<UiSidebarProvider>,
+    pub sidebar_cloud: Vec<UiSidebarProvider>,
+    pub board_rows: Vec<UiBoardRow>,
+    pub local_configs: Vec<UiLocalCliConfig>,
+    pub cloud_configs: Vec<UiCloudKeyConfig>,
+    pub history_series: Vec<UiHistorySeries>,
+    pub update: UiUpdateState,
+    pub connected_summary: String,
+    pub burn_summary: String,
+    pub last_sync_text: String,
+}
+
+impl Default for UiStateSnapshot {
+    fn default() -> Self {
+        Self {
+            theme: UiThemeMode::System,
+            system_dark: false,
+            active_tab: UiTab::Board,
+            status: UiStatusStrip {
+                is_polling: false,
+                progress: 0.0,
+                status_text: "Ready — configure providers or enable local CLI detection".into(),
+                progress_detail: String::new(),
+            },
+            sidebar_local: Vec::new(),
+            sidebar_cloud: Vec::new(),
+            board_rows: Vec::new(),
+            local_configs: default_local_cli_configs(),
+            cloud_configs: default_cloud_provider_configs(),
+            history_series: Vec::new(),
+            update: UiUpdateState::default(),
+            connected_summary: "0 connected · 2 local · 9 cloud".into(),
+            burn_summary: "Est. burn: $0.00/h".into(),
+            last_sync_text: "Last sync: never".into(),
+        }
+    }
+}
+
+/// Normalized UI callback events emitted by `MainWindow` for `src/main.rs` dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    RefreshAll,
+    CancelRefresh,
+    ThemeChanged(UiThemeMode),
+    ToggleSidebarProvider { id: String, enabled: bool },
+    SelectProvider(String),
+    FilterBoard { query: String, origin_mode: i32 },
+    SortBoard { column: UiSortColumn, ascending: bool },
+    ActivateBoardRow(String),
+    SaveCloudKey { id: String, key: String },
+    TestCloudKey { id: String, key: String },
+    ClearCloudKey(String),
+    ToggleCloudEnabled { id: String, enabled: bool },
+    ToggleLocalCli { id: String, auto_detect: bool },
+    ScanLocalCli(String),
+    DetectAllLocalClis,
+    ChangeHistoryWindow(i32),
+    RefreshHistory,
+    ExportHistoryCsv,
+    CheckForUpdates,
+    InstallUpdate,
+    MinimizeToTray,
+    QuitApp,
+}
+
+/// Sorts `UiBoardRow` items in-place matching the Slint grid header click state.
+pub fn sort_board_rows(rows: &mut [UiBoardRow], column: UiSortColumn, ascending: bool) {
+    rows.sort_by(|a, b| {
+        let ord = match column {
+            UiSortColumn::Provider => a.provider.cmp(&b.provider),
+            UiSortColumn::ModelTier => a.model_tier.cmp(&b.model_tier),
+            UiSortColumn::Used => a.used_value.total_cmp(&b.used_value),
+            UiSortColumn::Limit => a.limit_value.total_cmp(&b.limit_value),
+            UiSortColumn::BurnRate => a.burn_rate_value.total_cmp(&b.burn_rate_value),
+            UiSortColumn::Reset => a.reset_seconds.cmp(&b.reset_seconds),
+            UiSortColumn::Status => a.status_rank.cmp(&b.status_rank),
+        };
+        if ascending { ord } else { ord.reverse() }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_mode_roundtrip_and_dwm_colors() {
+        assert_eq!(UiThemeMode::from_str_lossy("dark-blue"), UiThemeMode::DarkBlue);
+        assert_eq!(UiThemeMode::DarkBlue.as_str(), "dark-blue");
+        assert!(UiThemeMode::DarkBlue.is_dark(false));
+        assert!(!UiThemeMode::System.is_dark(false));
+        assert!(UiThemeMode::System.is_dark(true));
+
+        let dark_blue = UiThemeMode::DarkBlue.dwm_colors(false);
+        assert!(dark_blue.immersive_dark);
+        assert_eq!(DwmColors::rgb_to_colorref(dark_blue.caption_rgb), 0x0034_1F14);
+        assert_eq!(DwmColors::rgb_to_colorref(dark_blue.border_rgb), 0x005C_4133);
+    }
+
+    #[test]
+    fn nine_cloud_and_two_local_defaults_match_provider_ids() {
+        let cloud = default_cloud_provider_configs();
+        let local = default_local_cli_configs();
+        assert_eq!(cloud.len(), 9);
+        assert_eq!(local.len(), 2);
+        for item in &cloud {
+            assert_eq!(parse_provider_slug(&item.id), Some(item.provider_id));
+        }
+        for item in &local {
+            assert_eq!(parse_provider_slug(&item.id), Some(item.provider_id));
+        }
+    }
+
+    #[test]
+    fn unconfigured_snapshot_is_excluded_from_board_rows() {
+        let snap = UsageSnapshot::new(ProviderId::OpenAI, UsageStatus::Unconfigured);
+        assert!(UiBoardRow::from_snapshot(&snap, None, vec![], Utc::now()).is_none());
+    }
+
+    #[test]
+    fn api_key_masking_hides_middle_characters() {
+        assert_eq!(mask_api_key(""), "");
+        assert_eq!(mask_api_key("short"), "••••••••");
+        assert_eq!(mask_api_key("sk-proj-12345678abcd"), "sk-p••••••••abcd");
+    }
+
+    #[test]
+    fn app_icon_rgba_has_exact_dimensions() {
+        let rgba = generate_app_icon_rgba(32);
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+    }
+}

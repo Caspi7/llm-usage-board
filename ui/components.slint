@@ -1,0 +1,697 @@
+import {
+    Palette,
+    Tone,
+    ProviderKind,
+} from "tokens.slint";
+
+export enum IconGlyph {
+    Board,
+    Providers,
+    History,
+    Help,
+    Refresh,
+    Update,
+    Theme,
+    More,
+    Close,
+    Search,
+    Check,
+    Eye,
+    EyeOff,
+    Trash,
+    Bolt,
+    Save,
+    Folder,
+    Alert,
+    Download,
+}
+
+export component FluentIcon {
+    in property <IconGlyph> glyph;
+    in property <length> size: 14px;
+    in property <color> ink: Palette.fg;
+    in property <bool> warm-folder: false;
+
+    width: size;
+    height: size;
+
+    private property <string> cmd:
+        glyph == IconGlyph.Board ? "M2 2 H7 V7 H2 Z M9 2 H14 V7 H9 Z M2 9 H7 V14 H2 Z M9 9 H14 V14 H9 Z" :
+        glyph == IconGlyph.Providers ? "M6.5 9.5 A3.5 3.5 0 1 1 9.5 6.5 L14 11 V14 H11 V12 H9 V10 Z M4.5 5.5 A0.8 0.8 0 1 0 4.5 5.4" :
+        glyph == IconGlyph.History ? "M2 13.5 H14 M3.5 11.5 V8 M7 11.5 V4.5 M10.5 11.5 V6.5 M13.5 11.5 V3" :
+        glyph == IconGlyph.Help ? "M8 14 A6 6 0 1 1 8 2 A6 6 0 1 1 8 14 M6.2 6.2 A1.9 1.9 0 1 1 9.4 7.6 C8.8 8.2 8 8.5 8 9.6 M8 11.6 V11.8" :
+        glyph == IconGlyph.Refresh ? "M13.2 6.2 A5.5 5.5 0 0 0 3.7 4.4 L2.5 5.6 M2.5 2.5 V5.6 H5.6 M2.8 9.8 A5.5 5.5 0 0 0 12.3 11.6 L13.5 10.4 M13.5 13.5 V10.4 H10.4" :
+        glyph == IconGlyph.Update ? "M8 2.5 V10.5 M4.8 7.5 L8 10.7 L11.2 7.5 M3 13.2 H13" :
+        glyph == IconGlyph.Theme ? "M8 1.8 V3.2 M8 12.8 V14.2 M1.8 8 H3.2 M12.8 8 H14.2 M3.6 3.6 L4.6 4.6 M11.4 11.4 L12.4 12.4 M12.4 3.6 L11.4 4.6 M4.6 11.4 L3.6 12.4 M10.6 8 A2.6 2.6 0 1 1 5.4 8 A2.6 2.6 0 1 1 10.6 8" :
+        glyph == IconGlyph.More ? "M3.2 8 A0.8 0.8 0 1 1 3.19 8 M8 8 A0.8 0.8 0 1 1 7.99 8 M12.8 8 A0.8 0.8 0 1 1 12.79 8" :
+        glyph == IconGlyph.Close ? "M4 4 L12 12 M12 4 L4 12" :
+        glyph == IconGlyph.Search ? "M7 11.8 A4.8 4.8 0 1 1 7 2.2 A4.8 4.8 0 1 1 7 11.8 M10.5 10.5 L14 14" :
+        glyph == IconGlyph.Check ? "M3 8.4 L6.4 11.8 L13 4.5" :
+        glyph == IconGlyph.Eye ? "M1.5 8 C3.3 4.8 5.5 3.5 8 3.5 C10.5 3.5 12.7 4.8 14.5 8 C12.7 11.2 10.5 12.5 8 12.5 C5.5 12.5 3.3 11.2 1.5 8 Z M9.8 8 A1.8 1.8 0 1 1 6.2 8 A1.8 1.8 0 1 1 9.8 8" :
+        glyph == IconGlyph.EyeOff ? "M2 2 L14 14 M5.5 4.1 A7.5 7.5 0 0 1 8 3.5 C10.5 3.5 12.7 4.8 14.5 8 C13.9 9.1 13.1 10 12.2 10.8 M9.9 12.1 A7.2 7.2 0 0 1 8 12.5 C5.5 12.5 3.3 11.2 1.5 8 C2.3 6.5 3.4 5.4 4.6 4.7" :
+        glyph == IconGlyph.Trash ? "M2.8 4.2 H13.2 M6 4.2 V2.6 H10 V4.2 M4.2 4.2 L4.8 13.4 H11.2 L11.8 4.2 M6.6 6.8 V11 M9.4 6.8 V11" :
+        glyph == IconGlyph.Bolt ? "M8.8 1.8 L3.8 8.6 H8 L7.2 14.2 L12.2 7.4 H8 Z" :
+        glyph == IconGlyph.Save ? "M3 2.5 H11.2 L13.5 4.8 V13.5 H3 Z M5.2 2.5 V6 H10.2 V2.5 M5.2 13.5 V9 H10.8 V13.5" :
+        glyph == IconGlyph.Folder ? "M2 4 C2 3.4 2.4 3 3 3 H6.2 L7.6 4.6 H13 C13.6 4.6 14 5 14 5.6 V12 C14 12.6 13.6 13 13 13 H3 C2.4 13 2 12.6 2 12 Z" :
+        glyph == IconGlyph.Alert ? "M8 2.4 L14.2 13.2 H1.8 Z M8 6.4 V9.4 M8 11.2 V11.5" :
+        "M8 2.5 V10.5 M4.8 7.5 L8 10.7 L11.2 7.5 M3 13.2 H13";
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.cmd;
+        fill: root.warm-folder || root.glyph == IconGlyph.Folder ? Palette.folder : transparent;
+        stroke: root.warm-folder || root.glyph == IconGlyph.Folder ? Palette.folder-stroke : root.ink;
+        stroke-width: root.warm-folder || root.glyph == IconGlyph.Folder ? 1px : 1.4px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+}
+
+export component CommandTabButton inherits Rectangle {
+    in property <string> label: "";
+    in property <IconGlyph> icon;
+    in property <bool> has-icon: true;
+    in property <bool> active: false;
+    in property <bool> primary: false;
+    in property <Tone> tone: Tone.Neutral;
+    in property <color> icon-tint: Palette.fg;
+    in property <bool> enabled: true;
+    in property <string> hint: "";
+    in property <bool> icon-only: false;
+
+    callback clicked();
+    callback hovered(bool, string);
+
+    height: 36px;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    border-bottom-left-radius: 0px;
+    border-bottom-right-radius: 0px;
+    border-width: 1px;
+
+    private property <bool> is-primary: root.primary || root.active;
+    private property <color> tone-ink: Palette.tone-ink(root.tone);
+    private property <color> tone-hover-bg: root.tone == Tone.Accent ? Palette.surface-hover : Palette.tone-bg(root.tone);
+
+    background:
+        !root.enabled ? Palette.header-bg :
+        root.is-primary ? (ta.pressed ? Palette.accent-pressed : (ta.has-hover ? Palette.accent-hover : Palette.accent)) :
+        (ta.pressed ? Palette.surface-pressed :
+         (ta.has-hover ? (root.tone != Tone.Neutral ? root.tone-hover-bg : Palette.surface-hover) :
+          (root.tone == Tone.Success ? Palette.success-bg : Palette.surface)));
+
+    border-color:
+        !root.enabled ? Palette.border :
+        fs.has-focus ? Palette.accent :
+        root.is-primary ? Palette.accent :
+        (root.tone != Tone.Neutral ? root.tone-ink : Palette.border);
+
+    private property <color> fg-ink:
+        !root.enabled ? Palette.disabled-fg :
+        root.is-primary ? #ffffff :
+        (root.tone != Tone.Neutral ? root.tone-ink : Palette.fg);
+
+    private property <color> resolved-icon-ink:
+        !root.enabled ? Palette.disabled-fg :
+        root.is-primary ? #ffffff :
+        (root.tone != Tone.Neutral ? root.tone-ink : root.icon-tint);
+
+    accessible-role: button;
+    accessible-label: root.label != "" ? root.label : root.hint;
+    accessible-enabled: root.enabled;
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == " " || event.text == "\n" || event.text == Key.Return)) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+        changed has-hover => {
+            root.hovered(self.has-hover, root.hint);
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.icon-only ? 10px : 11px;
+        padding-right: root.icon-only ? 10px : 11px;
+        spacing: 6px;
+        alignment: center;
+
+        if root.has-icon : Rectangle {
+            width: 14px;
+            height: 34px;
+            FluentIcon {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                size: 14px;
+                glyph: root.icon;
+                ink: root.resolved-icon-ink;
+            }
+        }
+
+        if !root.icon-only && root.label != "" : Text {
+            text: root.label;
+            color: root.fg-ink;
+            font-size: 13px;
+            font-weight: root.is-primary ? 650 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> label: "";
+    in property <IconGlyph> icon: IconGlyph.Check;
+    in property <bool> has-icon: false;
+    in property <bool> primary: false;
+    in property <bool> tab: false;
+    in property <Tone> tone: Tone.Neutral;
+    in property <bool> enabled: true;
+    in property <length> horizontal-padding: 9px;
+    in property <length> control-height: 30px;
+
+    callback clicked();
+
+    height: root.control-height;
+    border-radius: 6px;
+    border-width: 1px;
+
+    private property <color> tone-ink: Palette.tone-ink(root.tone);
+    private property <color> tone-hover: root.tone == Tone.Accent ? Palette.surface-hover : Palette.tone-bg(root.tone);
+
+    background:
+        !root.enabled ? Palette.surface-readonly :
+        root.primary ? (ta.pressed ? Palette.accent-pressed : (ta.has-hover ? Palette.accent-hover : Palette.accent)) :
+        (ta.pressed ? Palette.surface-pressed :
+         (ta.has-hover ? (root.tone != Tone.Neutral ? root.tone-hover : Palette.surface-hover) : Palette.surface));
+
+    border-color:
+        !root.enabled ? Palette.border :
+        fs.has-focus ? Palette.accent :
+        root.primary ? Palette.accent :
+        (root.tone != Tone.Neutral ? root.tone-ink : Palette.border);
+
+    private property <color> text-ink:
+        !root.enabled ? Palette.disabled-fg :
+        root.primary ? #ffffff :
+        (root.tone != Tone.Neutral ? root.tone-ink : Palette.fg);
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == " " || event.text == "\n" || event.text == Key.Return)) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.horizontal-padding;
+        padding-right: root.horizontal-padding;
+        spacing: 5px;
+        alignment: center;
+
+        if root.has-icon : Rectangle {
+            width: 14px;
+            height: parent.height;
+            FluentIcon {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                size: 14px;
+                glyph: root.icon;
+                ink: root.text-ink;
+            }
+        }
+
+        if root.label != "" : Text {
+            text: root.label;
+            color: root.text-ink;
+            font-size: 13px;
+            font-weight: root.primary || root.tab ? 600 : 450;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component ModalCloseButton inherits Rectangle {
+    callback clicked();
+
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    border-width: 1px;
+    background: ta.pressed ? Palette.surface-pressed : (ta.has-hover ? Palette.danger-bg : Palette.surface);
+    border-color: fs.has-focus ? Palette.accent : (ta.has-hover ? Palette.danger : Palette.border);
+
+    accessible-role: button;
+    accessible-label: "Close";
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == "\n" || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+
+    FluentIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        size: 14px;
+        glyph: IconGlyph.Close;
+        ink: ta.has-hover ? Palette.danger : Palette.muted;
+    }
+}
+
+export component Meter inherits Rectangle {
+    in property <float> progress: 0.0;
+    in property <color> fill-color: Palette.accent;
+
+    height: 5px;
+    border-radius: 3px;
+    background: Palette.track-bg;
+    clip: true;
+
+    private property <float> clamped: max(0.0, min(1.0, root.progress));
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        height: parent.height;
+        width: parent.width * root.clamped;
+        border-radius: 3px;
+        background: root.fill-color;
+        animate width { duration: 160ms; easing: ease-out; }
+    }
+}
+
+export component SemanticPill inherits Rectangle {
+    in property <string> text: "";
+    in property <Tone> tone: Tone.Neutral;
+    in property <bool> dot: false;
+    in property <bool> selected: false;
+
+    height: 22px;
+    border-radius: 11px;
+    background: root.selected ? #ffffff24 : Palette.tone-bg(root.tone);
+    border-width: root.selected ? 1px : 0px;
+    border-color: #ffffff55;
+
+    private property <color> resolved-ink: root.selected ? #ffffff : Palette.tone-ink(root.tone);
+
+    if root.dot : Rectangle {
+        x: 8px;
+        y: (parent.height - self.height) / 2;
+        width: 6px;
+        height: 6px;
+        border-radius: 3px;
+        background: root.resolved-ink;
+    }
+
+    HorizontalLayout {
+        padding-left: root.dot ? 21px : 8px;
+        padding-right: 8px;
+
+        Text {
+            text: root.text;
+            color: root.resolved-ink;
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component ChipPill inherits Rectangle {
+    in property <string> label: "";
+    in property <Tone> tone: Tone.Accent;
+    in property <bool> active: false;
+    in property <bool> dismissible: false;
+
+    callback clicked();
+
+    height: 22px;
+    border-radius: 11px;
+    border-width: 1px;
+
+    private property <color> tone-ink: Palette.tone-ink(root.tone);
+
+    background: root.active ? Palette.tone-bg(root.tone) : (ta.has-hover ? Palette.surface-hover : Palette.surface-readonly);
+    border-color: ta.has-hover || root.active ? root.tone-ink : transparent;
+
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        Text {
+            text: root.dismissible ? (root.label + "  ×") : root.label;
+            color: root.active || ta.has-hover ? root.tone-ink : Palette.muted;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 450;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component FluentTextInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <bool> masked: false;
+    in property <bool> monospace: false;
+    in property <bool> enabled: true;
+
+    callback edited(string);
+    callback accepted(string);
+
+    private property <bool> revealed: false;
+
+    height: 30px;
+    border-radius: 6px;
+    border-width: 1px;
+    background: root.enabled ? Palette.surface : Palette.surface-readonly;
+    border-color: ti.has-focus ? Palette.accent : (hover-ta.has-hover && root.enabled ? Palette.border-strong : Palette.border);
+
+    hover-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.text;
+        clicked => {
+            ti.focus();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: root.masked ? 4px : 9px;
+        spacing: 4px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            if root.text == "" && root.placeholder != "" : Text {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                color: Palette.muted;
+                font-size: root.monospace ? 12px : 13px;
+                font-family: root.monospace ? "Cascadia Mono" : "Segoe UI Variable Text";
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            ti := TextInput {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.text;
+                enabled: root.enabled;
+                single-line: true;
+                input-type: (root.masked && !root.revealed) ? InputType.password : InputType.text;
+                color: root.enabled ? Palette.fg : Palette.disabled-fg;
+                selection-background-color: Palette.accent;
+                selection-foreground-color: #ffffff;
+                font-size: root.monospace ? 12px : 13px;
+                font-family: root.monospace ? "Cascadia Mono" : "Segoe UI Variable Text";
+                vertical-alignment: center;
+
+                edited => {
+                    root.edited(self.text);
+                }
+                accepted => {
+                    root.accepted(self.text);
+                }
+            }
+        }
+
+        if root.masked : Rectangle {
+            width: 24px;
+            height: 24px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: eye-ta.has-hover ? Palette.surface-hover : transparent;
+
+            eye-ta := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: MouseCursor.pointer;
+                clicked => {
+                    root.revealed = !root.revealed;
+                    ti.focus();
+                }
+            }
+
+            FluentIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                size: 13px;
+                glyph: root.revealed ? IconGlyph.EyeOff : IconGlyph.Eye;
+                ink: eye-ta.has-hover ? Palette.fg : Palette.muted;
+            }
+        }
+    }
+}
+
+export component FluentCheckBox inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <string> label: "";
+    in property <bool> enabled: true;
+
+    callback toggled(bool);
+
+    height: 22px;
+    background: transparent;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 7px;
+
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            border-width: 1px;
+            background:
+                !root.enabled ? Palette.surface-readonly :
+                root.checked ? (ta.has-hover ? Palette.accent-hover : Palette.accent) :
+                (ta.has-hover ? Palette.surface-hover : Palette.surface);
+            border-color:
+                !root.enabled ? Palette.border :
+                root.checked ? Palette.accent : Palette.border-strong;
+
+            if root.checked : FluentIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                size: 11px;
+                glyph: IconGlyph.Check;
+                ink: #ffffff;
+            }
+        }
+
+        if root.label != "" : Text {
+            text: root.label;
+            color: root.enabled ? Palette.fg : Palette.disabled-fg;
+            font-size: 13px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component GroupHeader inherits Rectangle {
+    in property <string> title: "";
+    in property <string> count-text: "";
+    in property <ProviderKind> kind: ProviderKind.LocalCli;
+
+    height: 29px;
+    background: Palette.header-bg;
+    border-radius: 4px;
+
+    Rectangle {
+        x: 0px;
+        y: 6px;
+        width: 3px;
+        height: parent.height - 12px;
+        border-radius: 1.5px;
+        background: root.kind == ProviderKind.LocalCli ? Palette.drive : Palette.imported;
+    }
+
+    Text {
+        x: 9px;
+        y: 0px;
+        width: parent.width - 64px;
+        height: parent.height;
+        text: root.title;
+        color: Palette.muted;
+        font-size: 12.5px;
+        font-weight: 650;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    if root.count-text != "" : Text {
+        x: parent.width - 54px;
+        y: 0px;
+        width: 46px;
+        height: parent.height;
+        text: root.count-text;
+        color: Palette.muted;
+        font-size: 11.5px;
+        font-weight: 600;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+export component SidebarProviderRow inherits Rectangle {
+    in property <string> name: "";
+    in-out property <bool> checked: false;
+    in property <bool> selected: false;
+    in property <string> badge-text: "";
+    in property <Tone> badge-tone: Tone.Neutral;
+    in property <bool> live-dot: false;
+
+    callback toggled(bool);
+    callback clicked();
+
+    height: 36px;
+    border-radius: 4px;
+    background: root.selected ? Palette.accent-pressed : (row-ta.has-hover ? Palette.surface-hover : Palette.surface);
+
+    row-ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 8px;
+
+        Rectangle {
+            width: 18px;
+            height: parent.height;
+
+            FluentCheckBox {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                checked: root.checked;
+                toggled(val) => {
+                    root.checked = val;
+                    root.toggled(val);
+                }
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.name;
+            color: root.selected ? #ffffff : Palette.fg;
+            font-size: 13px;
+            font-weight: root.selected ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.badge-text != "" : Rectangle {
+            width: badge.preferred-width;
+            height: parent.height;
+            badge := SemanticPill {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                text: root.badge-text;
+                tone: root.badge-tone;
+                dot: root.live-dot;
+                selected: root.selected;
+            }
+        }
+    }
+}
+
+export component SparklineBars inherits Rectangle {
+    in property <[float]> values: [0.2, 0.35, 0.25, 0.5, 0.72, 0.64, 0.48, 0.85, 0.9, 0.55, 0.4, 0.62];
+    in property <color> bar-color: Palette.accent;
+    in property <color> track-color: Palette.track-bg;
+    in property <length> bar-spacing: 2px;
+    in property <bool> selected: false;
+
+    height: 20px;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: root.bar-spacing;
+        alignment: stretch;
+
+        for val in root.values : Rectangle {
+            horizontal-stretch: 1;
+            min-width: 2px;
+            height: parent.height;
+            background: root.selected ? #ffffff18 : root.track-color;
+            border-radius: 1.5px;
+            clip: true;
+
+            Rectangle {
+                private property <float> v: max(0.08, min(1.0, val));
+                x: 0px;
+                y: parent.height * (1.0 - self.v);
+                width: parent.width;
+                height: parent.height * self.v;
+                border-radius: 1.5px;
+                background: root.selected ? #ffffffd8 : root.bar-color;
+            }
+        }
+    }
+}

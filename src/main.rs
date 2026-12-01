@@ -1,0 +1,2307 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Local, TimeDelta, Utc};
+use llm_usage_board::{alerts, core, providers, storage, ui, updater};
+use serde::{Deserialize, Serialize};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Model, ModelRc, PhysicalPosition, SharedString, Timer,
+    TimerMode, VecModel, Weak,
+};
+
+use core::{AsyncPoller, BackoffPolicy, ProviderId, ProviderOrigin, UsageSnapshot, UsageStatus};
+use providers::{CloudProvider, LocalAntigravityProvider, LocalCodexProvider, UsageProvider};
+use storage::{AppSettings, Storage, WindowPosition};
+use ui::{
+    CLOUD_PROVIDERS_ORDERED, LOCAL_PROVIDERS_ORDERED, TrayCommand, TrayController, UiBoardRow,
+    UiCloudKeyConfig, UiHistorySeries, UiLocalCliConfig, UiSidebarProvider, UiSortColumn,
+    UiThemeMode, UiTone,
+};
+use updater::{DownloadProgress, GitHubUpdater, Release};
+
+slint::include_modules!();
+
+const POLL_INTERVAL: Duration = Duration::from_secs(60);
+const TRAY_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const SYSTEM_THEME_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+const HISTORY_RETENTION_DAYS: i64 = 30;
+const DEFAULT_UPDATE_OWNER: &str = "Caspi7";
+const DEFAULT_UPDATE_REPO: &str = "llm-usage-board";
+
+thread_local! {
+    static APP_STATE: RefCell<Option<Rc<RefCell<AppState>>>> = const { RefCell::new(None) };
+}
+
+fn with_app_state<R>(f: impl FnOnce(&Rc<RefCell<AppState>>) -> R) -> Option<R> {
+    let state = APP_STATE.with(|slot| slot.borrow().clone())?;
+    Some(f(&state))
+}
+
+#[cfg(windows)]
+mod single_instance {
+    use std::io;
+
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
+    };
+    use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    use windows::core::{PCWSTR, w};
+
+    const MUTEX_NAME: PCWSTR = w!("Local\\LlmUsageBoardSingleInstance");
+
+    pub enum MutexAcquire {
+        Acquired(SingleInstanceMutex),
+        AlreadyRunning,
+    }
+
+    pub struct SingleInstanceMutex {
+        handle: Option<HANDLE>,
+    }
+
+    impl SingleInstanceMutex {
+        pub fn acquire() -> io::Result<MutexAcquire> {
+            // SAFETY: MUTEX_NAME is a static null-terminated UTF-16 string.
+            let handle = unsafe { CreateMutexW(None, true, MUTEX_NAME) }.map_err(io::Error::from)?;
+            // SAFETY: Immediately reads the thread-local Win32 error set by CreateMutexW.
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                // SAFETY: `handle` is a valid handle returned by CreateMutexW.
+                let _ = unsafe { CloseHandle(handle) };
+                focus_existing_window();
+                return Ok(MutexAcquire::AlreadyRunning);
+            }
+            Ok(MutexAcquire::Acquired(Self {
+                handle: Some(handle),
+            }))
+        }
+
+        pub fn release(&mut self) -> io::Result<()> {
+            if let Some(handle) = self.handle.take() {
+                // SAFETY: `handle` was created on this thread with initial ownership.
+                let _ = unsafe { ReleaseMutex(handle) };
+                // SAFETY: `handle` is an open kernel handle owned exclusively by this struct.
+                unsafe { CloseHandle(handle) }.map_err(io::Error::from)?;
+            }
+            Ok(())
+        }
+
+        pub fn reacquire(&mut self) -> io::Result<()> {
+            if self.handle.is_some() {
+                return Ok(());
+            }
+            // SAFETY: MUTEX_NAME is a static null-terminated UTF-16 string.
+            let handle = unsafe { CreateMutexW(None, true, MUTEX_NAME) }.map_err(io::Error::from)?;
+            // SAFETY: Immediately reads the thread-local Win32 error set by CreateMutexW.
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                // SAFETY: `handle` is a valid handle returned by CreateMutexW.
+                let _ = unsafe { CloseHandle(handle) };
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "another instance acquired the single-instance mutex",
+                ));
+            }
+            self.handle = Some(handle);
+            Ok(())
+        }
+    }
+
+    impl Drop for SingleInstanceMutex {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                // SAFETY: `handle` is released and closed once on the owning thread.
+                let _ = unsafe { ReleaseMutex(handle) };
+                let _ = unsafe { CloseHandle(handle) };
+            }
+        }
+    }
+
+    fn focus_existing_window() {
+        let title: Vec<u16> = format!("LLM Usage Board v{}\0", env!("CARGO_PKG_VERSION"))
+            .encode_utf16()
+            .collect();
+        // SAFETY: `title` is null-terminated UTF-16 and lives for the call.
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) }
+            && hwnd != HWND::default()
+            && unsafe { IsWindowVisible(hwnd).as_bool() }
+        {
+            // SAFETY: `hwnd` is a valid visible top-level window from FindWindowW.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod single_instance {
+    use std::io;
+
+    pub enum MutexAcquire {
+        Acquired(SingleInstanceMutex),
+        AlreadyRunning,
+    }
+
+    pub struct SingleInstanceMutex;
+
+    impl SingleInstanceMutex {
+        pub fn acquire() -> io::Result<MutexAcquire> {
+            Ok(MutexAcquire::Acquired(Self))
+        }
+
+        pub fn release(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        pub fn reacquire(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+}
+
+use single_instance::{MutexAcquire, SingleInstanceMutex};
+
+struct AppDirs {
+    db_path: PathBuf,
+    secrets_dir: PathBuf,
+    providers_path: PathBuf,
+    updates_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct ProviderPreferences {
+    local_auto_detect: HashMap<String, bool>,
+    cloud_enabled: HashMap<String, bool>,
+}
+
+struct UiModels {
+    local_sidebar: Rc<VecModel<SidebarProviderItem>>,
+    cloud_sidebar: Rc<VecModel<SidebarProviderItem>>,
+    local_providers: Rc<VecModel<LocalCliConfig>>,
+    cloud_providers: Rc<VecModel<CloudProviderConfig>>,
+    board_rows: Rc<VecModel<UsageBoardRow>>,
+    history_series: Rc<VecModel<HistorySeries>>,
+}
+
+impl UiModels {
+    fn new() -> Self {
+        Self {
+            local_sidebar: Rc::new(VecModel::default()),
+            cloud_sidebar: Rc::new(VecModel::default()),
+            local_providers: Rc::new(VecModel::default()),
+            cloud_providers: Rc::new(VecModel::default()),
+            board_rows: Rc::new(VecModel::default()),
+            history_series: Rc::new(VecModel::default()),
+        }
+    }
+
+    fn bind(&self, app: &MainWindow) {
+        app.set_local_sidebar_items(ModelRc::from(self.local_sidebar.clone()));
+        app.set_cloud_sidebar_items(ModelRc::from(self.cloud_sidebar.clone()));
+        app.set_local_providers(ModelRc::from(self.local_providers.clone()));
+        app.set_cloud_providers(ModelRc::from(self.cloud_providers.clone()));
+        app.set_board_rows(ModelRc::from(self.board_rows.clone()));
+        app.set_history_series(ModelRc::from(self.history_series.clone()));
+    }
+}
+
+struct AppState {
+    app: Weak<MainWindow>,
+    models: UiModels,
+    tray: Option<TrayController>,
+    mutex: SingleInstanceMutex,
+    storage: Storage,
+    settings: AppSettings,
+    theme_mode: UiThemeMode,
+    system_dark: bool,
+    secrets_dir: PathBuf,
+    providers_path: PathBuf,
+    updates_dir: PathBuf,
+    runtime: Arc<tokio::runtime::Runtime>,
+    local_auto_detect: HashMap<ProviderId, bool>,
+    cloud_keys: HashMap<ProviderId, String>,
+    cloud_enabled: HashMap<ProviderId, bool>,
+    cloud_last_tested: HashMap<ProviderId, String>,
+    cloud_test_snapshots: HashMap<ProviderId, UsageSnapshot>,
+    cloud_testing: HashSet<ProviderId>,
+    snapshots: HashMap<ProviderId, UsageSnapshot>,
+    burn_rates: HashMap<ProviderId, f64>,
+    alerts: alerts::ThresholdEvaluator,
+    poll_cycle_id: u64,
+    shared_cycle_id: Arc<AtomicU64>,
+    active_pollers: Vec<Arc<AsyncPoller>>,
+    poll_tasks: Vec<tokio::task::JoinHandle<()>>,
+    expected_in_cycle: usize,
+    completed_in_cycle: HashSet<ProviderId>,
+    is_polling: bool,
+    test_generations: HashMap<ProviderId, u64>,
+    local_scan_generations: HashMap<ProviderId, u64>,
+    filter_query: String,
+    origin_filter_mode: i32,
+    sort_column: UiSortColumn,
+    sort_ascending: bool,
+    selected_provider_id: String,
+    history_window_days: i32,
+    updater: Option<GitHubUpdater>,
+    pending_release: Option<Arc<Release>>,
+    update_checking: bool,
+    update_downloading: bool,
+    update_check_generation: u64,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mutex = match SingleInstanceMutex::acquire()? {
+        MutexAcquire::Acquired(mutex) => mutex,
+        MutexAcquire::AlreadyRunning => return Ok(()),
+    };
+
+    let dirs = resolve_app_dirs()?;
+    let storage = Storage::open(&dirs.db_path)?;
+    let _ = storage.prune_before(Utc::now() - TimeDelta::days(HISTORY_RETENTION_DAYS));
+    let _ = storage.maintenance(64);
+
+    let settings = storage.load_settings()?;
+    let theme_mode = UiThemeMode::from_str_lossy(&settings.theme);
+    let system_dark = ui::detect_system_dark_mode();
+
+    let cloud_keys = load_all_cloud_keys(&dirs.secrets_dir);
+    let prefs = load_preferences(&dirs.providers_path);
+    let (local_auto_detect, cloud_enabled) = resolve_provider_flags(&prefs, &cloud_keys);
+
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("llm-usage-worker")
+            .build()?,
+    );
+
+    let app = MainWindow::new()?;
+    let tray = TrayController::new("LLM Usage Board").ok();
+    let tray_available = tray.is_some();
+
+    let models = UiModels::new();
+    models.bind(&app);
+
+    let palette = Palette::get(&app);
+    palette.set_system_dark(system_dark);
+    palette.set_mode(to_slint_theme(theme_mode));
+
+    app.set_current_version(SharedString::from(env!("CARGO_PKG_VERSION")));
+    app.set_latest_version(SharedString::from(env!("CARGO_PKG_VERSION")));
+    app.set_history_window_days(1);
+
+    if let Some(pos) = settings.window_pos.filter(|p| p.x > -30_000 && p.y > -30_000) {
+        app.window()
+            .set_position(PhysicalPosition::new(pos.x, pos.y));
+    }
+
+    let updater = build_updater().ok();
+    let auto_update = settings.auto_update;
+
+    let state = Rc::new(RefCell::new(AppState {
+        app: app.as_weak(),
+        models,
+        tray,
+        mutex,
+        storage,
+        settings,
+        theme_mode,
+        system_dark,
+        secrets_dir: dirs.secrets_dir,
+        providers_path: dirs.providers_path,
+        updates_dir: dirs.updates_dir,
+        runtime: Arc::clone(&runtime),
+        local_auto_detect,
+        cloud_keys,
+        cloud_enabled,
+        cloud_last_tested: HashMap::new(),
+        cloud_test_snapshots: HashMap::new(),
+        cloud_testing: HashSet::new(),
+        snapshots: HashMap::new(),
+        burn_rates: HashMap::new(),
+        alerts: alerts::ThresholdEvaluator::default(),
+        poll_cycle_id: 0,
+        shared_cycle_id: Arc::new(AtomicU64::new(0)),
+        active_pollers: Vec::new(),
+        poll_tasks: Vec::new(),
+        expected_in_cycle: 0,
+        completed_in_cycle: HashSet::new(),
+        is_polling: false,
+        test_generations: HashMap::new(),
+        local_scan_generations: HashMap::new(),
+        filter_query: String::new(),
+        origin_filter_mode: 0,
+        sort_column: UiSortColumn::Provider,
+        sort_ascending: true,
+        selected_provider_id: String::new(),
+        history_window_days: 1,
+        updater,
+        pending_release: None,
+        update_checking: false,
+        update_downloading: false,
+        update_check_generation: 0,
+    }));
+
+    APP_STATE.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::clone(&state));
+    });
+
+    {
+        let mut st = state.borrow_mut();
+        sync_all_ui(&mut st);
+    }
+
+    wire_callbacks(&app, &state, tray_available);
+
+    app.show()?;
+    let _ = ui::sync_current_thread_window_dwm(theme_mode, system_dark);
+
+    Timer::single_shot(Duration::ZERO, || {
+        with_app_state(|state_rc| {
+            let (mode, sys_dark) = {
+                let st = state_rc.borrow();
+                (st.theme_mode, st.system_dark)
+            };
+            let _ = ui::sync_current_thread_window_dwm(mode, sys_dark);
+            start_poll_cycle(&mut state_rc.borrow_mut());
+        });
+    });
+
+    if auto_update {
+        with_app_state(|state_rc| {
+            trigger_update_check(&mut state_rc.borrow_mut(), false);
+        });
+    }
+
+    let tray_timer = Timer::default();
+    tray_timer.start(TimerMode::Repeated, TRAY_POLL_INTERVAL, || {
+        drain_tray_events();
+    });
+
+    let theme_timer = Timer::default();
+    theme_timer.start(TimerMode::Repeated, SYSTEM_THEME_CHECK_INTERVAL, || {
+        schedule_system_theme_check();
+    });
+
+    slint::run_event_loop_until_quit()?;
+
+    drop(tray_timer);
+    drop(theme_timer);
+    shutdown_cleanup(&state);
+    APP_STATE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    drop(state);
+
+    if let Ok(rt) = Arc::try_unwrap(runtime) {
+        rt.shutdown_timeout(Duration::from_millis(250));
+    }
+
+    Ok(())
+}
+
+fn resolve_app_dirs() -> io::Result<AppDirs> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join("AppData").join("Local")))
+        .unwrap_or_else(std::env::temp_dir);
+
+    let root = base.join("LlmUsageBoard");
+    let secrets_dir = root.join("secrets");
+    let updates_dir = root.join("updates");
+
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&secrets_dir)?;
+    fs::create_dir_all(&updates_dir)?;
+
+    Ok(AppDirs {
+        db_path: root.join("usage.db"),
+        secrets_dir,
+        providers_path: root.join("providers.json"),
+        updates_dir,
+    })
+}
+
+fn build_updater() -> Result<GitHubUpdater, updater::UpdateError> {
+    let owner = std::env::var("LLM_USAGE_BOARD_GITHUB_OWNER")
+        .ok()
+        .filter(|val| !val.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_UPDATE_OWNER.into());
+    let repo = std::env::var("LLM_USAGE_BOARD_GITHUB_REPO")
+        .ok()
+        .filter(|val| !val.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_UPDATE_REPO.into());
+    GitHubUpdater::new(&owner, &repo)
+}
+
+fn secret_path(secrets_dir: &Path, id: ProviderId) -> PathBuf {
+    secrets_dir.join(format!("{}.key.dpapi", ui::provider_slug(id)))
+}
+
+fn load_all_cloud_keys(secrets_dir: &Path) -> HashMap<ProviderId, String> {
+    let mut keys = HashMap::new();
+    for id in CLOUD_PROVIDERS_ORDERED {
+        let path = secret_path(secrets_dir, id);
+        let Ok(ciphertext) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(plain) = core::decrypt_secret(&ciphertext) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(plain) else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            keys.insert(id, trimmed.to_owned());
+        }
+    }
+    keys
+}
+
+fn save_cloud_key_file(secrets_dir: &Path, id: ProviderId, key: &str) -> io::Result<()> {
+    fs::create_dir_all(secrets_dir)?;
+    let encrypted = core::encrypt_secret(key.as_bytes())?;
+    let target = secret_path(secrets_dir, id);
+    let tmp = secrets_dir.join(format!("{}.key.dpapi.tmp", ui::provider_slug(id)));
+    fs::write(&tmp, &encrypted)?;
+    if target.exists() {
+        let _ = fs::remove_file(&target);
+    }
+    fs::rename(&tmp, &target)
+}
+
+fn clear_cloud_key_file(secrets_dir: &Path, id: ProviderId) -> io::Result<()> {
+    match fs::remove_file(secret_path(secrets_dir, id)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn load_preferences(path: &Path) -> ProviderPreferences {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_preferences(state: &AppState) {
+    let mut local_auto_detect = HashMap::new();
+    for id in LOCAL_PROVIDERS_ORDERED {
+        local_auto_detect.insert(
+            ui::provider_slug(id).into(),
+            state.local_auto_detect.get(&id).copied().unwrap_or(true),
+        );
+    }
+    let mut cloud_enabled = HashMap::new();
+    for id in CLOUD_PROVIDERS_ORDERED {
+        cloud_enabled.insert(
+            ui::provider_slug(id).into(),
+            state.cloud_enabled.get(&id).copied().unwrap_or(false),
+        );
+    }
+    let prefs = ProviderPreferences {
+        local_auto_detect,
+        cloud_enabled,
+    };
+    if let Ok(json) = serde_json::to_vec_pretty(&prefs) {
+        let _ = fs::write(&state.providers_path, json);
+    }
+}
+
+fn resolve_provider_flags(
+    prefs: &ProviderPreferences,
+    cloud_keys: &HashMap<ProviderId, String>,
+) -> (HashMap<ProviderId, bool>, HashMap<ProviderId, bool>) {
+    let mut local = HashMap::new();
+    for id in LOCAL_PROVIDERS_ORDERED {
+        let slug = ui::provider_slug(id);
+        let enabled = prefs.local_auto_detect.get(slug).copied().unwrap_or(true);
+        local.insert(id, enabled);
+    }
+
+    let mut cloud = HashMap::new();
+    for id in CLOUD_PROVIDERS_ORDERED {
+        let slug = ui::provider_slug(id);
+        let has_key = cloud_keys.contains_key(&id);
+        let enabled = if has_key {
+            prefs.cloud_enabled.get(slug).copied().unwrap_or(true)
+        } else {
+            false
+        };
+        cloud.insert(id, enabled);
+    }
+    (local, cloud)
+}
+
+fn build_provider(
+    id: ProviderId,
+    cloud_key: Option<String>,
+) -> io::Result<Arc<dyn UsageProvider>> {
+    match id {
+        ProviderId::CodexLocal => Ok(Arc::new(LocalCodexProvider::new())),
+        ProviderId::AntigravityLocal => Ok(Arc::new(LocalAntigravityProvider::new())),
+        _ => Ok(Arc::new(CloudProvider::new(id, cloud_key)?)),
+    }
+}
+
+fn wire_callbacks(app: &MainWindow, state: &Rc<RefCell<AppState>>, tray_available: bool) {
+    app.on_refresh_all({
+        let state = Rc::clone(state);
+        move || {
+            start_poll_cycle(&mut state.borrow_mut());
+        }
+    });
+
+    app.on_cancel_refresh({
+        let state = Rc::clone(state);
+        move || {
+            cancel_poll_cycle(&mut state.borrow_mut(), "Polling canceled");
+        }
+    });
+
+    app.on_theme_changed({
+        let state = Rc::clone(state);
+        move |slint_mode| {
+            let mode = from_slint_theme(slint_mode);
+            let sys_dark = ui::detect_system_dark_mode();
+            let app_weak = {
+                let mut st = state.borrow_mut();
+                st.theme_mode = mode;
+                st.system_dark = sys_dark;
+                st.settings.theme = mode.as_str().into();
+                let _ = st.storage.save_settings(&st.settings);
+                st.app.clone()
+            };
+            if let Some(win) = app_weak.upgrade() {
+                let palette = Palette::get(&win);
+                palette.set_system_dark(sys_dark);
+                palette.set_mode(to_slint_theme(mode));
+                win.set_status_text(SharedString::from(format!("Theme set to {}", mode.label())));
+            }
+            let _ = ui::sync_current_thread_window_dwm(mode, sys_dark);
+        }
+    });
+
+    app.on_sidebar_provider_toggled({
+        let state = Rc::clone(state);
+        move |id, enabled| {
+            handle_provider_toggled(&mut state.borrow_mut(), id.as_str(), enabled);
+        }
+    });
+
+    app.on_sidebar_provider_selected({
+        let state = Rc::clone(state);
+        move |id| {
+            handle_provider_selected(&mut state.borrow_mut(), id.as_str(), false);
+        }
+    });
+
+    app.on_board_filter_changed({
+        let state = Rc::clone(state);
+        move |query, origin_mode| {
+            let mut st = state.borrow_mut();
+            st.filter_query = query.into();
+            st.origin_filter_mode = origin_mode;
+            sync_board_rows(&mut st);
+        }
+    });
+
+    app.on_sort_requested({
+        let state = Rc::clone(state);
+        move |col, ascending| {
+            let mut st = state.borrow_mut();
+            st.sort_column = from_slint_sort_column(col);
+            st.sort_ascending = ascending;
+            sync_board_rows(&mut st);
+        }
+    });
+
+    app.on_board_row_selected({
+        let state = Rc::clone(state);
+        move |id| {
+            handle_provider_selected(&mut state.borrow_mut(), id.as_str(), false);
+        }
+    });
+
+    app.on_board_row_activated({
+        let state = Rc::clone(state);
+        move |id| {
+            handle_provider_selected(&mut state.borrow_mut(), id.as_str(), true);
+        }
+    });
+
+    app.on_save_cloud_key({
+        let state = Rc::clone(state);
+        move |id, key| {
+            handle_save_cloud_key(&mut state.borrow_mut(), id.as_str(), key.as_str());
+        }
+    });
+
+    app.on_test_cloud_key({
+        let state = Rc::clone(state);
+        move |id, key| {
+            handle_test_cloud_key(&mut state.borrow_mut(), id.as_str(), key.as_str());
+        }
+    });
+
+    app.on_clear_cloud_key({
+        let state = Rc::clone(state);
+        move |id| {
+            handle_clear_cloud_key(&mut state.borrow_mut(), id.as_str());
+        }
+    });
+
+    app.on_toggle_cloud_enabled({
+        let state = Rc::clone(state);
+        move |id, enabled| {
+            handle_cloud_enabled_toggle(&mut state.borrow_mut(), id.as_str(), enabled);
+        }
+    });
+
+    app.on_toggle_local_cli({
+        let state = Rc::clone(state);
+        move |id, auto_detect| {
+            handle_local_toggle(&mut state.borrow_mut(), id.as_str(), auto_detect);
+        }
+    });
+
+    app.on_scan_local_cli({
+        let state = Rc::clone(state);
+        move |id| {
+            handle_scan_local_cli(&mut state.borrow_mut(), id.as_str());
+        }
+    });
+
+    app.on_detect_all_local_clis({
+        let state = Rc::clone(state);
+        move || {
+            handle_detect_all_local_clis(&mut state.borrow_mut());
+        }
+    });
+
+    app.on_history_window_changed({
+        let state = Rc::clone(state);
+        move |days| {
+            let mut st = state.borrow_mut();
+            st.history_window_days = if days == 7 { 7 } else { 1 };
+            sync_history_series(&mut st);
+        }
+    });
+
+    app.on_refresh_history({
+        let state = Rc::clone(state);
+        move || {
+            let mut st = state.borrow_mut();
+            sync_history_series(&mut st);
+            set_status_strip(
+                &st,
+                "History refreshed from local SQLite database",
+                None,
+            );
+        }
+    });
+
+    app.on_export_history_csv({
+        let state = Rc::clone(state);
+        move || {
+            handle_export_history_csv(&state.borrow());
+        }
+    });
+
+    app.on_check_for_updates({
+        let state = Rc::clone(state);
+        move || {
+            trigger_update_check(&mut state.borrow_mut(), true);
+        }
+    });
+
+    app.on_install_update({
+        let state = Rc::clone(state);
+        move || {
+            trigger_update_install(&mut state.borrow_mut());
+        }
+    });
+
+    app.on_minimize_to_tray({
+        let state = Rc::clone(state);
+        move || {
+            minimize_window_to_tray(&mut state.borrow_mut());
+        }
+    });
+
+    app.on_quit_app({
+        let state = Rc::clone(state);
+        move || {
+            request_quit(&state);
+        }
+    });
+
+    app.window().on_close_requested({
+        let state = Rc::clone(state);
+        move || {
+            if tray_available {
+                save_window_position(&mut state.borrow_mut());
+            } else {
+                request_quit(&state);
+            }
+            CloseRequestResponse::HideWindow
+        }
+    });
+}
+
+fn cancel_active_pollers(state: &mut AppState) {
+    state.poll_cycle_id = state.poll_cycle_id.wrapping_add(1);
+    state
+        .shared_cycle_id
+        .store(state.poll_cycle_id, Ordering::Release);
+    for poller in state.active_pollers.drain(..) {
+        poller.cancel();
+    }
+    for task in state.poll_tasks.drain(..) {
+        task.abort();
+    }
+    state.expected_in_cycle = 0;
+    state.completed_in_cycle.clear();
+    state.is_polling = false;
+}
+
+fn cancel_poll_cycle(state: &mut AppState, reason: &str) {
+    cancel_active_pollers(state);
+    if let Some(win) = state.app.upgrade() {
+        win.set_is_polling(false);
+        win.set_poll_progress(0.0);
+        win.set_progress_detail(SharedString::default());
+        win.set_status_text(SharedString::from(reason));
+    }
+}
+
+fn active_provider_configs(state: &AppState) -> Vec<(ProviderId, Option<String>)> {
+    let mut active = Vec::new();
+    for id in LOCAL_PROVIDERS_ORDERED {
+        if state.local_auto_detect.get(&id).copied().unwrap_or(true) {
+            active.push((id, None));
+        }
+    }
+    for id in CLOUD_PROVIDERS_ORDERED {
+        if state.cloud_enabled.get(&id).copied().unwrap_or(false)
+            && let Some(key) = state.cloud_keys.get(&id)
+        {
+            active.push((id, Some(key.clone())));
+        }
+    }
+    active
+}
+
+fn start_poll_cycle(state: &mut AppState) {
+    cancel_active_pollers(state);
+    let cycle_id = state.poll_cycle_id;
+    let active = active_provider_configs(state);
+
+    if active.is_empty() {
+        if let Some(win) = state.app.upgrade() {
+            win.set_is_polling(false);
+            win.set_poll_progress(0.0);
+            win.set_progress_detail(SharedString::default());
+            win.set_status_text(SharedString::from(
+                "No active providers enabled — configure API keys or enable local CLI detection",
+            ));
+        }
+        return;
+    }
+
+    let mut spawned = Vec::new();
+    for (id, key) in active {
+        match build_provider(id, key) {
+            Ok(provider) => spawned.push(provider),
+            Err(err) => {
+                let mut snap = UsageSnapshot::new(id, UsageStatus::Error);
+                snap.message = Some(format!("Provider initialization error: {err}"));
+                state.snapshots.insert(id, snap);
+            }
+        }
+    }
+
+    let total = spawned.len();
+    if total == 0 {
+        sync_all_ui(state);
+        return;
+    }
+
+    state.expected_in_cycle = total;
+    state.completed_in_cycle.clear();
+    state.is_polling = true;
+
+    if let Some(win) = state.app.upgrade() {
+        win.set_is_polling(true);
+        win.set_poll_progress(0.0);
+        win.set_progress_detail(SharedString::from(format!("0/{total} · polling…")));
+        win.set_status_text(SharedString::from(format!(
+            "Polling {total} active provider(s)…"
+        )));
+    }
+
+    for provider in spawned {
+        let poller = Arc::new(AsyncPoller::new(
+            provider,
+            POLL_INTERVAL,
+            BackoffPolicy::default(),
+        ));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<UsageSnapshot>(8);
+        let shared_cycle = Arc::clone(&state.shared_cycle_id);
+        let poller_for_run = Arc::clone(&poller);
+        let poller_for_rx = Arc::clone(&poller);
+
+        let run_handle = state.runtime.spawn(async move {
+            poller_for_run.run(tx).await;
+        });
+
+        let fwd_handle = state.runtime.spawn(async move {
+            while let Some(snapshot) = rx.recv().await {
+                if shared_cycle.load(Ordering::Acquire) != cycle_id {
+                    break;
+                }
+                let valid_req = snapshot
+                    .request_id
+                    .is_some_and(|req| poller_for_rx.is_current(req));
+                if !valid_req {
+                    continue;
+                }
+                let poller_ref = Arc::clone(&poller_for_rx);
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app_state(|state_rc| {
+                        handle_polled_snapshot(
+                            &mut state_rc.borrow_mut(),
+                            cycle_id,
+                            &poller_ref,
+                            snapshot,
+                        );
+                    });
+                });
+            }
+        });
+
+        state.active_pollers.push(poller);
+        state.poll_tasks.push(run_handle);
+        state.poll_tasks.push(fwd_handle);
+    }
+}
+
+fn handle_polled_snapshot(
+    state: &mut AppState,
+    cycle_id: u64,
+    poller: &AsyncPoller,
+    snapshot: UsageSnapshot,
+) {
+    if state.poll_cycle_id != cycle_id {
+        return;
+    }
+    let Some(req_id) = snapshot.request_id else {
+        return;
+    };
+    if !poller.is_current(req_id) {
+        return;
+    }
+
+    let provider_id = snapshot.provider_id;
+    let is_cloud = provider_id.origin() == ProviderOrigin::CloudApi;
+    if is_cloud {
+        state.cloud_last_tested.insert(
+            provider_id,
+            format!("Synced {}", Local::now().format("%H:%M:%S")),
+        );
+    }
+
+    record_and_evaluate_snapshot(state, snapshot);
+
+    if state.is_polling {
+        state.completed_in_cycle.insert(provider_id);
+        let done = state.completed_in_cycle.len();
+        let total = state.expected_in_cycle.max(1);
+        let progress = (done as f32 / total as f32).clamp(0.0, 1.0);
+        if done >= total {
+            state.is_polling = false;
+            if let Some(win) = state.app.upgrade() {
+                win.set_is_polling(false);
+                win.set_poll_progress(1.0);
+                win.set_progress_detail(SharedString::default());
+                win.set_status_text(SharedString::from(format!(
+                    "Synced {total} active provider(s)"
+                )));
+                win.set_last_sync_text(SharedString::from(format!(
+                    "Last sync: {}",
+                    Local::now().format("%H:%M:%S")
+                )));
+            }
+        } else if let Some(win) = state.app.upgrade() {
+            win.set_poll_progress(progress);
+            win.set_progress_detail(SharedString::from(format!("{done}/{total} · polling…")));
+        }
+    } else if let Some(win) = state.app.upgrade() {
+        win.set_last_sync_text(SharedString::from(format!(
+            "Last sync: {}",
+            Local::now().format("%H:%M:%S")
+        )));
+    }
+
+    sync_all_ui(state);
+}
+
+fn record_and_evaluate_snapshot(state: &mut AppState, snapshot: UsageSnapshot) {
+    let id = snapshot.provider_id;
+    let slug = ui::provider_slug(id);
+    let points_24h = state
+        .storage
+        .sparkline_24h(slug, snapshot.observed_at)
+        .unwrap_or_default();
+
+    let should_record = matches!(
+        snapshot.status,
+        UsageStatus::Online | UsageStatus::NearLimit | UsageStatus::RateLimited
+    );
+
+    if let Some(primary) = snapshot.limits.first() {
+        let cap = primary.limit.unwrap_or(0.0);
+        let rem = primary.remaining.unwrap_or(0.0);
+        let cur_used = if cap > 0.0 {
+            (cap - rem).max(0.0)
+        } else {
+            0.0
+        };
+
+        if let Some(rate) = compute_burn_rate(&points_24h, cur_used, snapshot.observed_at) {
+            state.burn_rates.insert(id, rate);
+        }
+
+        if should_record {
+            let db_snap = storage::UsageSnapshot {
+                provider: slug.into(),
+                used: cur_used,
+                limit: cap,
+                remaining: rem,
+                recorded_at: snapshot.observed_at,
+            };
+            let _ = state.storage.record_snapshot(&db_snap);
+        }
+
+        if cap > 0.0
+            && let Some(level) = state.alerts.evaluate(slug, cur_used, cap)
+        {
+            let pct = ((cur_used / cap) * 100.0).round();
+            let title = format!("{} Quota Alert", id.display_name());
+            let msg = format!(
+                "{} ({}) usage reached {pct:.0}%",
+                id.display_name(),
+                primary.name
+            );
+            let _ = alerts::notify(title, msg, level);
+        }
+    } else if should_record {
+        let db_snap = storage::UsageSnapshot {
+            provider: slug.into(),
+            used: 0.0,
+            limit: 0.0,
+            remaining: 0.0,
+            recorded_at: snapshot.observed_at,
+        };
+        let _ = state.storage.record_snapshot(&db_snap);
+    }
+
+    state.snapshots.insert(id, snapshot);
+}
+
+fn compute_burn_rate(
+    points: &[storage::SparklinePoint],
+    current_used: f64,
+    current_at: DateTime<Utc>,
+) -> Option<f64> {
+    if points.is_empty() {
+        return None;
+    }
+    let window_start = current_at - TimeDelta::hours(1);
+    let mut candidate: Option<storage::SparklinePoint> = None;
+    for pt in points.iter().rev() {
+        if pt.recorded_at < window_start || pt.used > current_used {
+            break;
+        }
+        candidate = Some(*pt);
+    }
+    let reference = candidate.or_else(|| points.last().copied())?;
+    alerts::burn_rate_per_hour(reference.used, reference.recorded_at, current_used, current_at)
+}
+
+fn handle_provider_toggled(state: &mut AppState, id_str: &str, enabled: bool) {
+    let Some(id) = ui::parse_provider_slug(id_str) else {
+        return;
+    };
+    if id.origin() == ProviderOrigin::LocalCli {
+        handle_local_toggle(state, id_str, enabled);
+    } else {
+        handle_cloud_enabled_toggle(state, id_str, enabled);
+    }
+}
+
+fn handle_local_toggle(state: &mut AppState, id_str: &str, auto_detect: bool) {
+    let Some(id) = ui::parse_provider_slug(id_str) else {
+        return;
+    };
+    if id.origin() != ProviderOrigin::LocalCli {
+        return;
+    }
+    state.local_auto_detect.insert(id, auto_detect);
+    save_preferences(state);
+    if !auto_detect {
+        state.snapshots.remove(&id);
+        state.burn_rates.remove(&id);
+        state.alerts.reset_provider(ui::provider_slug(id));
+    }
+    sync_all_ui(state);
+    start_poll_cycle(state);
+}
+
+fn handle_cloud_enabled_toggle(state: &mut AppState, id_str: &str, enabled: bool) {
+    let Some(id) = ui::parse_provider_slug(id_str) else {
+        return;
+    };
+    if id.origin() != ProviderOrigin::CloudApi {
+        return;
+    }
+    if enabled && !state.cloud_keys.contains_key(&id) {
+        state.cloud_enabled.insert(id, false);
+        sync_all_ui(state);
+        set_status_strip(
+            state,
+            &format!(
+                "Enter and save an API key for {} before enabling it",
+                id.display_name()
+            ),
+            None,
+        );
+        return;
+    }
+    state.cloud_enabled.insert(id, enabled);
+    save_preferences(state);
+    if !enabled {
+        state.snapshots.remove(&id);
+        state.burn_rates.remove(&id);
+        state.alerts.reset_provider(ui::provider_slug(id));
+    }
+    sync_all_ui(state);
+    start_poll_cycle(state);
+}
+
+fn handle_provider_selected(state: &mut AppState, id_str: &str, activate: bool) {
+    state.selected_provider_id = id_str.to_owned();
+    let found_idx = (0..state.models.board_rows.row_count())
+        .find(|&idx| {
+            state
+                .models
+                .board_rows
+                .row_data(idx)
+                .is_some_and(|row| row.id.as_str() == id_str)
+        })
+        .map_or(-1, |idx| idx as i32);
+
+    let parsed = ui::parse_provider_slug(id_str);
+    let has_error = parsed
+        .and_then(|id| state.snapshots.get(&id))
+        .is_some_and(|s| s.status == UsageStatus::Error);
+
+    if let Some(win) = state.app.upgrade() {
+        win.set_selected_provider_id(SharedString::from(id_str));
+        win.set_selected_row_index(found_idx);
+        if activate {
+            if has_error {
+                win.set_active_tab(ActiveTab::Providers);
+            } else {
+                win.set_active_tab(ActiveTab::History);
+            }
+        }
+    }
+
+    if activate && !has_error {
+        sync_history_series(state);
+    }
+
+    if let Some(id) = parsed {
+        if let Some(snap) = state.snapshots.get(&id) {
+            if let Some(msg) = &snap.message {
+                set_status_strip(state, &format!("{}: {msg}", id.display_name()), None);
+            }
+        } else if found_idx < 0 && !activate {
+            set_status_strip(
+                state,
+                &format!(
+                    "Selected {} — configure or enable it in the Providers tab",
+                    id.display_name()
+                ),
+                None,
+            );
+        }
+    }
+}
+
+fn handle_save_cloud_key(state: &mut AppState, id_str: &str, raw_input: &str) {
+    let Some(id) = ui::parse_provider_slug(id_str) else {
+        return;
+    };
+    if id.origin() != ProviderOrigin::CloudApi {
+        return;
+    }
+
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        set_status_strip(
+            state,
+            &format!(
+                "API key for {} cannot be empty (use Clear to remove)",
+                id.display_name()
+            ),
+            None,
+        );
+        return;
+    }
+
+    if let Some(existing) = state.cloud_keys.get(&id)
+        && (trimmed == ui::mask_api_key(existing) || trimmed.contains("••••"))
+    {
+        state.cloud_enabled.insert(id, true);
+        save_preferences(state);
+        sync_all_ui(state);
+        set_status_strip(
+            state,
+            &format!("{} key is already saved and enabled", id.display_name()),
+            None,
+        );
+        start_poll_cycle(state);
+        return;
+    }
+
+    match save_cloud_key_file(&state.secrets_dir, id, trimmed) {
+        Ok(()) => {
+            state.cloud_keys.insert(id, trimmed.to_owned());
+            state.cloud_enabled.insert(id, true);
+            state.cloud_test_snapshots.remove(&id);
+            save_preferences(state);
+            sync_all_ui(state);
+            set_status_strip(
+                state,
+                &format!(
+                    "Saved DPAPI-encrypted key for {} and started polling",
+                    id.display_name()
+                ),
+                None,
+            );
+            start_poll_cycle(state);
+        }
+        Err(err) => {
+            set_status_strip(
+                state,
+                &format!("Failed to encrypt key for {}: {err}", id.display_name()),
+                None,
+            );
+        }
+    }
+}
+
+fn handle_clear_cloud_key(state: &mut AppState, id_str: &str) {
+    let Some(id) = ui::parse_provider_slug(id_str) else {
+        return;
+    };
+    if id.origin() != ProviderOrigin::CloudApi {
+        return;
+    }
+
+    let _ = clear_cloud_key_file(&state.secrets_dir, id);
+    state.cloud_keys.remove(&id);
+    state.cloud_enabled.insert(id, false);
+    state.cloud_last_tested.remove(&id);
+    state.cloud_test_snapshots.remove(&id);
+    state.cloud_testing.remove(&id);
+    state.snapshots.remove(&id);
+    state.burn_rates.remove(&id);
+    state.alerts.reset_provider(ui::provider_slug(id));
+    let next_gen = state
+        .test_generations
+        .get(&id)
+        .copied()
+        .unwrap_or(0)
+        .wrapping_add(1);
+    state.test_generations.insert(id, next_gen);
+
+    save_preferences(state);
+    sync_all_ui(state);
+    start_poll_cycle(state);
+    set_status_strip(
+        state,
+        &format!("Cleared saved API key for {}", id.display_name()),
+        None,
+    );
+}
+
+fn handle_test_cloud_key(state: &mut AppState, id_str: &str, raw_input: &str) {
+    let Some(id) = ui::parse_provider_slug(id_str) else {
+        return;
+    };
+    if id.origin() != ProviderOrigin::CloudApi {
+        return;
+    }
+
+    let trimmed = raw_input.trim();
+    let key_to_test = if trimmed.is_empty()
+        || state
+            .cloud_keys
+            .get(&id)
+            .is_some_and(|saved| trimmed == ui::mask_api_key(saved) || trimmed.contains("••••"))
+    {
+        state.cloud_keys.get(&id).cloned()
+    } else {
+        Some(trimmed.to_owned())
+    };
+
+    let Some(key) = key_to_test else {
+        set_status_strip(
+            state,
+            &format!("Enter an API key for {} before testing", id.display_name()),
+            None,
+        );
+        return;
+    };
+
+    let provider = match build_provider(id, Some(key)) {
+        Ok(provider) => provider,
+        Err(err) => {
+            set_status_strip(
+                state,
+                &format!("Cannot initialize {} probe: {err}", id.display_name()),
+                None,
+            );
+            return;
+        }
+    };
+
+    let generation = state
+        .test_generations
+        .get(&id)
+        .copied()
+        .unwrap_or(0)
+        .wrapping_add(1);
+    state.test_generations.insert(id, generation);
+    state.cloud_testing.insert(id);
+    sync_providers_and_sidebar(state);
+    set_status_strip(
+        state,
+        &format!("Testing {} API key…", id.display_name()),
+        None,
+    );
+
+    let poller = AsyncPoller::new(provider, POLL_INTERVAL, BackoffPolicy::default());
+    state.runtime.spawn(async move {
+        let Some(snapshot) = poller.poll_once().await else {
+            return;
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app_state(|state_rc| {
+                let mut st = state_rc.borrow_mut();
+                if st.test_generations.get(&id).copied() != Some(generation) {
+                    return;
+                }
+                st.cloud_testing.remove(&id);
+                st.cloud_last_tested.insert(
+                    id,
+                    format!("Tested {}", Local::now().format("%H:%M:%S")),
+                );
+                let msg = snapshot.message.clone().unwrap_or_else(|| match snapshot.status {
+                    UsageStatus::Online => "Connection verified".into(),
+                    UsageStatus::NearLimit => "Verified (near quota limit)".into(),
+                    UsageStatus::RateLimited => "Rate limited".into(),
+                    UsageStatus::Error => "Verification failed".into(),
+                    UsageStatus::Unconfigured => "Missing API key".into(),
+                });
+                let is_saved_and_enabled = st.cloud_keys.contains_key(&id)
+                    && st.cloud_enabled.get(&id).copied().unwrap_or(false);
+                if is_saved_and_enabled {
+                    record_and_evaluate_snapshot(&mut st, snapshot.clone());
+                }
+                st.cloud_test_snapshots.insert(id, snapshot);
+                sync_all_ui(&mut st);
+                set_status_strip(&st, &format!("{}: {msg}", id.display_name()), None);
+            });
+        });
+    });
+}
+
+fn handle_scan_local_cli(state: &mut AppState, id_str: &str) {
+    let Some(id) = ui::parse_provider_slug(id_str) else {
+        return;
+    };
+    if id.origin() != ProviderOrigin::LocalCli {
+        return;
+    }
+
+    let Ok(provider) = build_provider(id, None) else {
+        return;
+    };
+    let generation = state
+        .local_scan_generations
+        .get(&id)
+        .copied()
+        .unwrap_or(0)
+        .wrapping_add(1);
+    state.local_scan_generations.insert(id, generation);
+    set_status_strip(
+        state,
+        &format!("Scanning local {} installation…", id.display_name()),
+        None,
+    );
+
+    let poller = AsyncPoller::new(provider, POLL_INTERVAL, BackoffPolicy::default());
+    state.runtime.spawn(async move {
+        let Some(snapshot) = poller.poll_once().await else {
+            return;
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app_state(|state_rc| {
+                let mut st = state_rc.borrow_mut();
+                if st.local_scan_generations.get(&id).copied() != Some(generation) {
+                    return;
+                }
+                let summary = snapshot.message.clone().unwrap_or_else(|| match snapshot.status {
+                    UsageStatus::Online => "Detected active local state".into(),
+                    UsageStatus::NearLimit => "Detected (near limit)".into(),
+                    UsageStatus::RateLimited => "Detected (rate limited)".into(),
+                    UsageStatus::Unconfigured => "Not found locally".into(),
+                    UsageStatus::Error => "Scan error".into(),
+                });
+                record_and_evaluate_snapshot(&mut st, snapshot);
+                sync_all_ui(&mut st);
+                set_status_strip(&st, &format!("{}: {summary}", id.display_name()), None);
+            });
+        });
+    });
+}
+
+fn handle_detect_all_local_clis(state: &mut AppState) {
+    for id in LOCAL_PROVIDERS_ORDERED {
+        state.local_auto_detect.insert(id, true);
+    }
+    save_preferences(state);
+    sync_all_ui(state);
+    start_poll_cycle(state);
+}
+
+fn handle_export_history_csv(state: &AppState) {
+    let now = Utc::now();
+    let mut rows: Vec<(String, storage::SparklinePoint)> = Vec::new();
+    for id in LOCAL_PROVIDERS_ORDERED
+        .into_iter()
+        .chain(CLOUD_PROVIDERS_ORDERED)
+    {
+        let slug = ui::provider_slug(id);
+        let points = if state.history_window_days == 7 {
+            state.storage.sparkline_7d(slug, now)
+        } else {
+            state.storage.sparkline_24h(slug, now)
+        };
+        if let Ok(points) = points {
+            for pt in points {
+                rows.push((id.display_name().to_owned(), pt));
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        set_status_strip(
+            state,
+            "No usage history snapshots in the selected window to export",
+            None,
+        );
+        return;
+    }
+
+    let mut csv = String::from("provider,recorded_at_utc,used,limit,remaining,utilization_pct\n");
+    for (provider, pt) in &rows {
+        let pct = if pt.limit > 0.0 {
+            format!("{:.2}", (pt.used / pt.limit) * 100.0)
+        } else {
+            String::new()
+        };
+        csv.push_str(&format!(
+            "{},{},{:.4},{:.4},{:.4},{}\n",
+            escape_csv(provider),
+            pt.recorded_at.to_rfc3339(),
+            pt.used,
+            pt.limit,
+            pt.remaining,
+            pct
+        ));
+    }
+
+    let export_dir = std::env::home_dir()
+        .map(|h| h.join("Downloads"))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| {
+            state
+                .secrets_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(std::env::temp_dir)
+        });
+    let file_name = format!(
+        "llm-usage-history-{}.csv",
+        Local::now().format("%Y%m%d-%H%M%S")
+    );
+    let path = export_dir.join(file_name);
+    let row_count = rows.len();
+    let app_weak = state.app.clone();
+
+    state.runtime.spawn(async move {
+        let result = tokio::fs::write(&path, csv.as_bytes()).await;
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = app_weak.upgrade() {
+                match result {
+                    Ok(()) => win.set_status_text(SharedString::from(format!(
+                        "Exported {row_count} history rows to {}",
+                        path.display()
+                    ))),
+                    Err(err) => win.set_status_text(SharedString::from(format!(
+                        "CSV export failed: {err}"
+                    ))),
+                }
+            }
+        });
+    });
+}
+
+fn escape_csv(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
+}
+
+fn trigger_update_check(state: &mut AppState, manual: bool) {
+    let Some(updater) = state.updater.clone() else {
+        if manual && let Some(win) = state.app.upgrade() {
+            win.set_update_sha256(SharedString::from(
+                "Invalid update repository configuration",
+            ));
+        }
+        return;
+    };
+
+    if state.update_checking {
+        return;
+    }
+
+    state.update_checking = true;
+    state.update_check_generation = state.update_check_generation.wrapping_add(1);
+    let generation = state.update_check_generation;
+
+    if manual && let Some(win) = state.app.upgrade() {
+        win.set_update_sha256(SharedString::from("Checking GitHub Releases for updates…"));
+    }
+
+    state.runtime.spawn(async move {
+        let result = updater.check_for_update(env!("CARGO_PKG_VERSION")).await;
+        let fallback_url = updater.fallback_url().to_owned();
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app_state(|state_rc| {
+                let mut st = state_rc.borrow_mut();
+                if st.update_check_generation != generation {
+                    return;
+                }
+                st.update_checking = false;
+                let Some(win) = st.app.upgrade() else {
+                    return;
+                };
+                match result {
+                    Ok(Some(release)) => {
+                        let tag = release.tag_name().to_owned();
+                        let clean_ver = tag.trim_start_matches('v').to_owned();
+                        st.pending_release = Some(Arc::new(release));
+                        win.set_update_available(true);
+                        win.set_latest_version(SharedString::from(&clean_ver));
+                        win.set_update_sha256(SharedString::from(format!(
+                            "SHA-256 will be verified against GitHub Release {tag} during download"
+                        )));
+                        win.set_release_notes(SharedString::from(format!(
+                            "LLM Usage Board {tag} is ready to install.\n\n\
+                            • Current installed version: v{}\n\
+                            • Target release: {tag}\n\
+                            • Security: Installer payload and SHA-256 checksum are verified before handoff\n\
+                            • Manual releases page: {fallback_url}",
+                            env!("CARGO_PKG_VERSION")
+                        )));
+                        win.set_status_text(SharedString::from(format!(
+                            "Update v{clean_ver} is available"
+                        )));
+                    }
+                    Ok(None) => {
+                        st.pending_release = None;
+                        win.set_update_available(false);
+                        win.set_latest_version(SharedString::from(env!("CARGO_PKG_VERSION")));
+                        if manual {
+                            win.set_update_sha256(SharedString::from(
+                                "No newer release found — you are running the latest version",
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            win.set_update_available(false);
+                            win.set_update_sha256(SharedString::from(format!(
+                                "Update check failed: {err}"
+                            )));
+                            win.set_release_notes(SharedString::from(format!(
+                                "Unable to reach GitHub Releases automatically ({err}).\n\n\
+                                Manual downloads remain available at:\n{fallback_url}"
+                            )));
+                        }
+                    }
+                }
+            });
+        });
+    });
+}
+
+fn trigger_update_install(state: &mut AppState) {
+    if state.update_downloading {
+        return;
+    }
+    let Some(updater) = state.updater.clone() else {
+        return;
+    };
+    let Some(release) = state.pending_release.clone() else {
+        set_status_strip(state, "No pending release to install — check for updates first", None);
+        return;
+    };
+    if let Err(err) = fs::create_dir_all(&state.updates_dir) {
+        if let Some(win) = state.app.upgrade() {
+            win.set_update_sha256(SharedString::from(format!(
+                "Cannot create update staging folder: {err}"
+            )));
+        }
+        return;
+    }
+
+    state.update_downloading = true;
+    let staging_root = state.updates_dir.clone();
+    let app_weak = state.app.clone();
+    if let Some(win) = state.app.upgrade() {
+        win.set_update_downloading(true);
+        win.set_update_sha256(SharedString::from(
+            "Downloading installer and verifying SHA-256…",
+        ));
+        win.set_status_text(SharedString::from("Downloading verified update…"));
+    }
+
+    state.runtime.spawn(async move {
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let result = updater
+            .download_installer(&release, None, &staging_root, |progress| {
+                if last_emit.elapsed() >= Duration::from_millis(120)
+                    || progress.total_bytes.is_some_and(|t| progress.downloaded_bytes >= t)
+                {
+                    last_emit = Instant::now();
+                    let weak = app_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = weak.upgrade() {
+                            update_download_progress_ui(&win, progress);
+                        }
+                    });
+                }
+            })
+            .await;
+
+        let fallback_url = updater.fallback_url().to_owned();
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app_state(|state_rc| {
+                complete_update_handoff(state_rc, result, &fallback_url);
+            });
+        });
+    });
+}
+
+fn update_download_progress_ui(win: &MainWindow, progress: DownloadProgress) {
+    let kb_done = progress.downloaded_bytes / 1024;
+    if let Some(total) = progress.total_bytes.filter(|&t| t > 0) {
+        let kb_total = total / 1024;
+        let ratio = (progress.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0);
+        win.set_poll_progress(ratio);
+        win.set_update_sha256(SharedString::from(format!(
+            "Downloading installer… {kb_done} KB / {kb_total} KB ({:.0}%)",
+            ratio * 100.0
+        )));
+    } else {
+        win.set_update_sha256(SharedString::from(format!(
+            "Downloading installer… {kb_done} KB"
+        )));
+    }
+}
+
+fn complete_update_handoff(
+    state_rc: &Rc<RefCell<AppState>>,
+    result: Result<updater::VerifiedInstaller, updater::UpdateError>,
+    fallback_url: &str,
+) {
+    match result {
+        Ok(installer) => {
+            if let Some(win) = state_rc.borrow().app.upgrade() {
+                win.set_update_sha256(SharedString::from(
+                    "SHA-256 verified — releasing single-instance mutex and launching installer…",
+                ));
+            }
+            let handoff_result = installer.handoff(|| state_rc.borrow_mut().mutex.release());
+            match handoff_result {
+                Ok(()) => {
+                    request_quit(state_rc);
+                }
+                Err(err) => {
+                    let mut st = state_rc.borrow_mut();
+                    let _ = st.mutex.reacquire();
+                    st.update_downloading = false;
+                    if let Some(win) = st.app.upgrade() {
+                        win.set_update_downloading(false);
+                        win.set_poll_progress(0.0);
+                        win.set_update_sha256(SharedString::from(format!(
+                            "Installer handoff failed: {}",
+                            err.reason
+                        )));
+                        win.set_status_text(SharedString::from(format!(
+                            "Update launch failed — download manually from {}",
+                            err.fallback_url
+                        )));
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            let mut st = state_rc.borrow_mut();
+            st.update_downloading = false;
+            if let Some(win) = st.app.upgrade() {
+                win.set_update_downloading(false);
+                win.set_poll_progress(0.0);
+                win.set_update_sha256(SharedString::from(format!("Download failed: {err}")));
+                win.set_status_text(SharedString::from(format!(
+                    "Update failed: {err} — {fallback_url}"
+                )));
+            }
+        }
+    }
+}
+
+fn sync_all_ui(state: &mut AppState) {
+    sync_providers_and_sidebar(state);
+    sync_board_rows(state);
+    sync_history_series(state);
+    sync_summaries(state);
+}
+
+fn sync_providers_and_sidebar(state: &mut AppState) {
+    let mut local_sidebar = Vec::with_capacity(LOCAL_PROVIDERS_ORDERED.len());
+    let mut local_configs = Vec::with_capacity(LOCAL_PROVIDERS_ORDERED.len());
+    let default_locals = ui::default_local_cli_configs();
+
+    for (idx, id) in LOCAL_PROVIDERS_ORDERED.into_iter().enumerate() {
+        let mut cfg = default_locals[idx].clone();
+        let auto_detect = state.local_auto_detect.get(&id).copied().unwrap_or(true);
+        cfg.auto_detect = auto_detect;
+
+        let (connected, side_status, side_tone) = if !auto_detect {
+            cfg.detected = false;
+            cfg.status_text = "Disabled".into();
+            cfg.status_tone = UiTone::Neutral;
+            cfg.detected_detail = "Auto-detection paused".into();
+            (false, "Disabled".into(), UiTone::Neutral)
+        } else if let Some(snap) = state.snapshots.get(&id) {
+            let (conn, text, tone) = snapshot_badge(snap.status, "Not Found");
+            cfg.detected = conn;
+            cfg.status_text = if snap.status == UsageStatus::Online {
+                "Detected".into()
+            } else {
+                text.clone()
+            };
+            cfg.status_tone = tone;
+            if let Some(msg) = &snap.message {
+                cfg.detected_detail = msg.clone();
+            } else if let Some(primary) = snap.limits.first()
+                && let Some(rem) = primary.remaining
+            {
+                cfg.detected_detail =
+                    format!("{}: {rem:.1}{} remaining", primary.name, primary.unit);
+            }
+            (conn, text, tone)
+        } else {
+            (false, "Auto".into(), UiTone::Drive)
+        };
+
+        let side_item = UiSidebarProvider {
+            id: cfg.id.clone(),
+            name: cfg.name.clone(),
+            origin: ProviderOrigin::LocalCli,
+            enabled: auto_detect,
+            connected,
+            status_text: side_status,
+            status_tone: side_tone,
+            summary_badge: "Local".into(),
+        };
+
+        local_sidebar.push(to_slint_sidebar_item(&side_item));
+        local_configs.push(to_slint_local_config(&cfg));
+    }
+
+    let mut cloud_sidebar = Vec::with_capacity(CLOUD_PROVIDERS_ORDERED.len());
+    let mut cloud_configs = Vec::with_capacity(CLOUD_PROVIDERS_ORDERED.len());
+    let default_clouds = ui::default_cloud_provider_configs();
+
+    for mut cfg in default_clouds {
+        let id = cfg.provider_id;
+        let has_key = state.cloud_keys.contains_key(&id);
+        let enabled = state.cloud_enabled.get(&id).copied().unwrap_or(false);
+        cfg.has_saved_key = has_key;
+        cfg.enabled = enabled;
+        cfg.masked_key = state
+            .cloud_keys
+            .get(&id)
+            .map(|k| ui::mask_api_key(k))
+            .unwrap_or_default();
+        if let Some(tested) = state.cloud_last_tested.get(&id) {
+            cfg.last_tested = tested.clone();
+        }
+
+        let snap = state
+            .snapshots
+            .get(&id)
+            .or_else(|| state.cloud_test_snapshots.get(&id));
+
+        let (connected, side_status, side_tone) = if state.cloud_testing.contains(&id) {
+            cfg.status_text = "Testing…".into();
+            cfg.status_tone = UiTone::Accent;
+            cfg.last_tested = "Testing…".into();
+            (false, "Testing".into(), UiTone::Accent)
+        } else if !has_key {
+            if let Some(test_snap) = state.cloud_test_snapshots.get(&id) {
+                let (_, text, tone) = snapshot_badge(test_snap.status, "Not Set");
+                cfg.status_text = text;
+                cfg.status_tone = tone;
+            }
+            (false, "Not Set".into(), UiTone::Neutral)
+        } else if !enabled {
+            cfg.status_text = "Paused".into();
+            cfg.status_tone = UiTone::Neutral;
+            (false, "Paused".into(), UiTone::Neutral)
+        } else if let Some(s) = snap {
+            let (conn, text, tone) = snapshot_badge(s.status, "Saved");
+            cfg.status_text = text.clone();
+            cfg.status_tone = tone;
+            (conn, text, tone)
+        } else {
+            cfg.status_text = "Saved".into();
+            cfg.status_tone = UiTone::Primary;
+            (false, "Saved".into(), UiTone::Primary)
+        };
+
+        let side_item = UiSidebarProvider {
+            id: cfg.id.clone(),
+            name: cfg.name.clone(),
+            origin: ProviderOrigin::CloudApi,
+            enabled,
+            connected,
+            status_text: side_status,
+            status_tone: side_tone,
+            summary_badge: String::new(),
+        };
+
+        cloud_sidebar.push(to_slint_sidebar_item(&side_item));
+        cloud_configs.push(to_slint_cloud_config(&cfg));
+    }
+
+    sync_vec_model(&state.models.local_sidebar, local_sidebar);
+    sync_vec_model(&state.models.cloud_sidebar, cloud_sidebar);
+    sync_vec_model(&state.models.local_providers, local_configs);
+    sync_vec_model(&state.models.cloud_providers, cloud_configs);
+}
+
+fn snapshot_badge(status: UsageStatus, unconfigured_label: &str) -> (bool, String, UiTone) {
+    match status {
+        UsageStatus::Online => (true, "Live".into(), UiTone::Success),
+        UsageStatus::NearLimit => (true, "Near Limit".into(), UiTone::Warning),
+        UsageStatus::RateLimited => (true, "Rate Ltd".into(), UiTone::Danger),
+        UsageStatus::Error => (false, "Error".into(), UiTone::Danger),
+        UsageStatus::Unconfigured => (false, unconfigured_label.into(), UiTone::Neutral),
+    }
+}
+
+fn sync_board_rows(state: &mut AppState) {
+    let now = Utc::now();
+    let query = state.filter_query.trim().to_ascii_lowercase();
+    let mut rows = Vec::new();
+
+    for id in LOCAL_PROVIDERS_ORDERED
+        .into_iter()
+        .chain(CLOUD_PROVIDERS_ORDERED)
+    {
+        let is_active = if id.origin() == ProviderOrigin::LocalCli {
+            state.local_auto_detect.get(&id).copied().unwrap_or(true)
+        } else {
+            state.cloud_enabled.get(&id).copied().unwrap_or(false)
+                && state.cloud_keys.contains_key(&id)
+        };
+        if !is_active {
+            continue;
+        }
+        let Some(snap) = state.snapshots.get(&id) else {
+            continue;
+        };
+
+        let slug = ui::provider_slug(id);
+        let points_24h = state.storage.sparkline_24h(slug, now).unwrap_or_default();
+        let sparkline = ui::normalize_sparkline_bars(&points_24h, 12);
+        let burn = state.burn_rates.get(&id).copied();
+
+        let Some(mut row) = UiBoardRow::from_snapshot(snap, burn, sparkline, now) else {
+            continue;
+        };
+        if row.sparkline_summary.is_empty()
+            && let Some(primary) = snap.limits.first()
+            && primary.limit.is_none()
+            && let Some(rem) = primary.remaining
+        {
+            row.sparkline_summary = format!("Remaining: {rem:.2} {}", primary.unit);
+        }
+
+        let origin_matches = match state.origin_filter_mode {
+            1 => row.origin == ProviderOrigin::LocalCli,
+            2 => row.origin == ProviderOrigin::CloudApi,
+            _ => true,
+        };
+        if !origin_matches {
+            continue;
+        }
+
+        if !query.is_empty()
+            && !row.provider.to_ascii_lowercase().contains(&query)
+            && !row.id.to_ascii_lowercase().contains(&query)
+            && !row.model_tier.to_ascii_lowercase().contains(&query)
+            && !row.status_text.to_ascii_lowercase().contains(&query)
+        {
+            continue;
+        }
+
+        rows.push(row);
+    }
+
+    ui::sort_board_rows(&mut rows, state.sort_column, state.sort_ascending);
+
+    let selected_idx = rows
+        .iter()
+        .position(|r| r.id == state.selected_provider_id)
+        .map_or(-1, |i| i as i32);
+
+    let slint_rows: Vec<UsageBoardRow> = rows.iter().map(to_slint_board_row).collect();
+    sync_vec_model(&state.models.board_rows, slint_rows);
+
+    if let Some(win) = state.app.upgrade() {
+        win.set_selected_row_index(selected_idx);
+    }
+}
+
+fn sync_history_series(state: &mut AppState) {
+    let now = Utc::now();
+    let mut series = Vec::new();
+
+    for id in LOCAL_PROVIDERS_ORDERED
+        .into_iter()
+        .chain(CLOUD_PROVIDERS_ORDERED)
+    {
+        let slug = ui::provider_slug(id);
+        let points_24h = state.storage.sparkline_24h(slug, now).unwrap_or_default();
+        let points_7d = state.storage.sparkline_7d(slug, now).unwrap_or_default();
+        if points_24h.is_empty() && points_7d.is_empty() {
+            continue;
+        }
+
+        let active_points = if state.history_window_days == 7 {
+            &points_7d
+        } else {
+            &points_24h
+        };
+
+        let mut rates = Vec::new();
+        for pair in active_points.windows(2) {
+            if let Some(rate) = alerts::burn_rate_per_hour(
+                pair[0].used,
+                pair[0].recorded_at,
+                pair[1].used,
+                pair[1].recorded_at,
+            ) {
+                rates.push(rate);
+            }
+        }
+        let peak_burn = rates.iter().copied().fold(0.0f64, f64::max);
+        let avg_burn = if rates.is_empty() {
+            0.0
+        } else {
+            rates.iter().sum::<f64>() / rates.len() as f64
+        };
+
+        let status_tone = match state.snapshots.get(&id).map(|s| s.status) {
+            Some(UsageStatus::Online) => UiTone::Success,
+            Some(UsageStatus::NearLimit) => UiTone::Warning,
+            Some(UsageStatus::RateLimited | UsageStatus::Error) => UiTone::Danger,
+            _ => match id.origin() {
+                ProviderOrigin::LocalCli => UiTone::Drive,
+                ProviderOrigin::CloudApi => UiTone::Imported,
+            },
+        };
+
+        let item = UiHistorySeries::from_sparklines(
+            id,
+            &points_24h,
+            &points_7d,
+            peak_burn,
+            avg_burn,
+            status_tone,
+        );
+        series.push(to_slint_history_series(&item));
+    }
+
+    sync_vec_model(&state.models.history_series, series);
+}
+
+fn sync_summaries(state: &AppState) {
+    let mut connected_count = 0usize;
+    let mut usd_burn = 0.0f64;
+    let mut unit_burn = 0.0f64;
+
+    for id in LOCAL_PROVIDERS_ORDERED
+        .into_iter()
+        .chain(CLOUD_PROVIDERS_ORDERED)
+    {
+        let is_active = if id.origin() == ProviderOrigin::LocalCli {
+            state.local_auto_detect.get(&id).copied().unwrap_or(true)
+        } else {
+            state.cloud_enabled.get(&id).copied().unwrap_or(false)
+                && state.cloud_keys.contains_key(&id)
+        };
+        if !is_active {
+            continue;
+        }
+        let Some(snap) = state.snapshots.get(&id) else {
+            continue;
+        };
+        if matches!(
+            snap.status,
+            UsageStatus::Online | UsageStatus::NearLimit | UsageStatus::RateLimited
+        ) {
+            connected_count += 1;
+        }
+        if let Some(rate) = state.burn_rates.get(&id).copied() {
+            let is_usd = snap
+                .limits
+                .first()
+                .is_some_and(|l| matches!(l.unit.as_str(), "usd" | "USD" | "credits"));
+            if is_usd {
+                usd_burn += rate;
+            } else {
+                unit_burn += rate;
+            }
+        }
+    }
+
+    let connected_text = format!("{connected_count} connected · 2 local · 9 cloud");
+    let burn_text = if usd_burn > 0.0 || unit_burn == 0.0 {
+        format!("Est. burn: ${usd_burn:.2}/h")
+    } else {
+        format!("Est. burn: {unit_burn:.1}/h")
+    };
+
+    if let Some(win) = state.app.upgrade() {
+        win.set_connected_summary(SharedString::from(connected_text));
+        win.set_burn_summary(SharedString::from(burn_text));
+    }
+
+    if let Some(tray) = &state.tray {
+        let _ = tray.set_tooltip(&format!(
+            "LLM Usage Board — {connected_count} connected"
+        ));
+    }
+}
+
+fn sync_vec_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, items: Vec<T>) {
+    if model.row_count() == items.len() {
+        for (idx, item) in items.into_iter().enumerate() {
+            if model.row_data(idx).as_ref() != Some(&item) {
+                model.set_row_data(idx, item);
+            }
+        }
+    } else {
+        model.set_vec(items);
+    }
+}
+
+fn set_status_strip(state: &AppState, text: &str, detail: Option<&str>) {
+    if let Some(win) = state.app.upgrade() {
+        win.set_status_text(SharedString::from(text));
+        if let Some(d) = detail {
+            win.set_progress_detail(SharedString::from(d));
+        }
+    }
+}
+
+fn drain_tray_events() {
+    let commands = with_app_state(|state_rc| {
+        state_rc
+            .borrow()
+            .tray
+            .as_ref()
+            .map(TrayController::poll_events)
+            .unwrap_or_default()
+    })
+    .unwrap_or_default();
+
+    for cmd in commands {
+        match cmd {
+            TrayCommand::ShowWindow => restore_window_from_tray(None),
+            TrayCommand::OpenProviders => restore_window_from_tray(Some(ActiveTab::Providers)),
+            TrayCommand::RefreshAll => {
+                with_app_state(|state_rc| start_poll_cycle(&mut state_rc.borrow_mut()));
+            }
+            TrayCommand::Exit => {
+                with_app_state(request_quit);
+                break;
+            }
+        }
+    }
+}
+
+fn schedule_system_theme_check() {
+    with_app_state(|state_rc| {
+        let st = state_rc.borrow();
+        let rt = Arc::clone(&st.runtime);
+        let prev = st.system_dark;
+        rt.spawn(async move {
+            let Ok(detected) = tokio::task::spawn_blocking(ui::detect_system_dark_mode).await else {
+                return;
+            };
+            if detected == prev {
+                return;
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app_state(|inner| {
+                    let (mode, app_weak) = {
+                        let mut st = inner.borrow_mut();
+                        st.system_dark = detected;
+                        (st.theme_mode, st.app.clone())
+                    };
+                    if let Some(win) = app_weak.upgrade() {
+                        Palette::get(&win).set_system_dark(detected);
+                    }
+                    let _ = ui::sync_current_thread_window_dwm(mode, detected);
+                });
+            });
+        });
+    });
+}
+
+fn restore_window_from_tray(target_tab: Option<ActiveTab>) {
+    let info = with_app_state(|state_rc| {
+        let st = state_rc.borrow();
+        (st.app.clone(), st.theme_mode, st.system_dark)
+    });
+    let Some((app_weak, mode, sys_dark)) = info else {
+        return;
+    };
+    if let Some(win) = app_weak.upgrade() {
+        if let Some(tab) = target_tab {
+            win.set_active_tab(tab);
+        }
+        let _ = win.show();
+    }
+    let _ = ui::show_current_thread_window();
+    let _ = ui::sync_current_thread_window_dwm(mode, sys_dark);
+}
+
+fn minimize_window_to_tray(state: &mut AppState) {
+    save_window_position(state);
+    let app_weak = state.app.clone();
+    let has_tray = state.tray.is_some();
+    if let Some(win) = app_weak.upgrade() {
+        if has_tray {
+            let _ = win.hide();
+        } else {
+            let _ = ui::hide_current_thread_window();
+        }
+    }
+}
+
+fn save_window_position(state: &mut AppState) {
+    let Some(win) = state.app.upgrade() else {
+        return;
+    };
+    let pos = win.window().position();
+    if pos.x > -30_000 && pos.y > -30_000 {
+        state.settings.window_pos = Some(WindowPosition { x: pos.x, y: pos.y });
+        let _ = state.storage.save_settings(&state.settings);
+    }
+}
+
+fn request_quit(state_rc: &Rc<RefCell<AppState>>) {
+    let app_weak = {
+        let mut st = state_rc.borrow_mut();
+        cancel_active_pollers(&mut st);
+        save_window_position(&mut st);
+        st.app.clone()
+    };
+    if let Some(win) = app_weak.upgrade() {
+        let _ = win.hide();
+    }
+    let _ = slint::quit_event_loop();
+}
+
+fn shutdown_cleanup(state_rc: &Rc<RefCell<AppState>>) {
+    let mut st = state_rc.borrow_mut();
+    cancel_active_pollers(&mut st);
+    save_window_position(&mut st);
+    let _ = st.storage.maintenance(32);
+}
+
+fn to_slint_theme(mode: UiThemeMode) -> ThemeMode {
+    match mode {
+        UiThemeMode::System => ThemeMode::System,
+        UiThemeMode::Light => ThemeMode::Light,
+        UiThemeMode::Dark => ThemeMode::Dark,
+        UiThemeMode::DarkBlue => ThemeMode::DarkBlue,
+    }
+}
+
+fn from_slint_theme(mode: ThemeMode) -> UiThemeMode {
+    match mode {
+        ThemeMode::System => UiThemeMode::System,
+        ThemeMode::Light => UiThemeMode::Light,
+        ThemeMode::Dark => UiThemeMode::Dark,
+        ThemeMode::DarkBlue => UiThemeMode::DarkBlue,
+    }
+}
+
+fn to_slint_tone(tone: UiTone) -> Tone {
+    match tone {
+        UiTone::Neutral => Tone::Neutral,
+        UiTone::Primary => Tone::Primary,
+        UiTone::Accent => Tone::Accent,
+        UiTone::Success => Tone::Success,
+        UiTone::Warning => Tone::Warning,
+        UiTone::Danger => Tone::Danger,
+        UiTone::Drive => Tone::Drive,
+        UiTone::Imported => Tone::Imported,
+        UiTone::Teal => Tone::Teal,
+    }
+}
+
+fn to_slint_kind(origin: ProviderOrigin) -> ProviderKind {
+    match origin {
+        ProviderOrigin::LocalCli => ProviderKind::LocalCli,
+        ProviderOrigin::CloudApi => ProviderKind::CloudApi,
+    }
+}
+
+fn from_slint_sort_column(column: SortColumn) -> UiSortColumn {
+    match column {
+        SortColumn::Provider => UiSortColumn::Provider,
+        SortColumn::ModelTier => UiSortColumn::ModelTier,
+        SortColumn::Used => UiSortColumn::Used,
+        SortColumn::Limit => UiSortColumn::Limit,
+        SortColumn::BurnRate => UiSortColumn::BurnRate,
+        SortColumn::Reset => UiSortColumn::Reset,
+        SortColumn::Status => UiSortColumn::Status,
+    }
+}
+
+fn to_slint_sidebar_item(item: &UiSidebarProvider) -> SidebarProviderItem {
+    SidebarProviderItem {
+        id: SharedString::from(&item.id),
+        name: SharedString::from(&item.name),
+        kind: to_slint_kind(item.origin),
+        enabled: item.enabled,
+        connected: item.connected,
+        status_text: SharedString::from(&item.status_text),
+        status_tone: to_slint_tone(item.status_tone),
+        summary_badge: SharedString::from(&item.summary_badge),
+    }
+}
+
+fn to_slint_board_row(row: &UiBoardRow) -> UsageBoardRow {
+    UsageBoardRow {
+        id: SharedString::from(&row.id),
+        provider: SharedString::from(&row.provider),
+        kind: to_slint_kind(row.origin),
+        model_tier: SharedString::from(&row.model_tier),
+        used_text: SharedString::from(&row.used_text),
+        limit_text: SharedString::from(&row.limit_text),
+        used_ratio: row.used_ratio,
+        burn_rate_text: SharedString::from(&row.burn_rate_text),
+        reset_text: SharedString::from(&row.reset_text),
+        status_text: SharedString::from(&row.status_text),
+        status_tone: to_slint_tone(row.status_tone),
+        sparkline: ModelRc::new(VecModel::from(row.sparkline.clone())),
+        sparkline_summary: SharedString::from(&row.sparkline_summary),
+    }
+}
+
+fn to_slint_cloud_config(cfg: &UiCloudKeyConfig) -> CloudProviderConfig {
+    CloudProviderConfig {
+        id: SharedString::from(&cfg.id),
+        name: SharedString::from(&cfg.name),
+        env_hint: SharedString::from(&cfg.env_hint),
+        key_prefix_hint: SharedString::from(&cfg.key_prefix_hint),
+        masked_key: SharedString::from(&cfg.masked_key),
+        has_saved_key: cfg.has_saved_key,
+        enabled: cfg.enabled,
+        status_text: SharedString::from(&cfg.status_text),
+        status_tone: to_slint_tone(cfg.status_tone),
+        last_tested: SharedString::from(&cfg.last_tested),
+    }
+}
+
+fn to_slint_local_config(cfg: &UiLocalCliConfig) -> LocalCliConfig {
+    LocalCliConfig {
+        id: SharedString::from(&cfg.id),
+        name: SharedString::from(&cfg.name),
+        path_hint: SharedString::from(&cfg.path_hint),
+        auto_detect: cfg.auto_detect,
+        detected: cfg.detected,
+        status_text: SharedString::from(&cfg.status_text),
+        status_tone: to_slint_tone(cfg.status_tone),
+        detected_detail: SharedString::from(&cfg.detected_detail),
+    }
+}
+
+fn to_slint_history_series(item: &UiHistorySeries) -> HistorySeries {
+    HistorySeries {
+        id: SharedString::from(&item.id),
+        provider: SharedString::from(&item.provider),
+        kind: to_slint_kind(item.origin),
+        range_24h_total: SharedString::from(&item.range_24h_total),
+        range_7d_total: SharedString::from(&item.range_7d_total),
+        peak_burn: SharedString::from(&item.peak_burn),
+        avg_burn: SharedString::from(&item.avg_burn),
+        bars_24h: ModelRc::new(VecModel::from(item.bars_24h.clone())),
+        bars_7d: ModelRc::new(VecModel::from(item.bars_7d.clone())),
+        status_tone: to_slint_tone(item.status_tone),
+    }
+}

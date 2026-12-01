@@ -1,0 +1,2109 @@
+import { Palette as WidgetPalette, ScrollView } from "std-widgets.slint";
+import {
+    ThemeMode,
+    ActiveTab,
+    Tone,
+    ProviderKind,
+    SortColumn,
+    SidebarProviderItem,
+    UsageBoardRow,
+    CloudProviderConfig,
+    LocalCliConfig,
+    HistorySeries,
+    HelpCardItem,
+    Palette,
+} from "tokens.slint";
+import {
+    IconGlyph,
+    FluentIcon,
+    CommandTabButton,
+    ActionButton,
+    ModalCloseButton,
+    Meter,
+    SemanticPill,
+    ChipPill,
+    FluentTextInput,
+    FluentCheckBox,
+    GroupHeader,
+    SidebarProviderRow,
+    SparklineBars,
+} from "components.slint";
+
+export {
+    ThemeMode,
+    ActiveTab,
+    Tone,
+    ProviderKind,
+    SortColumn,
+    SidebarProviderItem,
+    UsageBoardRow,
+    CloudProviderConfig,
+    LocalCliConfig,
+    HistorySeries,
+    HelpCardItem,
+    Palette,
+}
+
+export component MainWindow inherits Window {
+    title: "LLM Usage Board v1.1.0";
+    preferred-width: 1360px;
+    preferred-height: 800px;
+    min-width: 1130px;
+    min-height: 635px;
+    background: Palette.bg;
+
+    // Navigation & interactive UI state
+    in-out property <ActiveTab> active-tab: ActiveTab.Board;
+    in-out property <int> help-section-index: 0;
+    in-out property <int> history-window-days: 1;
+    in-out property <string> board-filter-text: "";
+    in-out property <int> origin-filter-mode: 0; // 0 = All, 1 = Local CLI, 2 = Cloud API
+    in-out property <string> selected-provider-id: "";
+    in-out property <int> selected-row-index: -1;
+    in-out property <SortColumn> sort-column: SortColumn.Provider;
+    in-out property <bool> sort-ascending: true;
+
+    // Status & progress strip
+    in-out property <bool> is-polling: false;
+    in-out property <float> poll-progress: 0.0;
+    in-out property <string> status-text: "Ready — configure providers or enable local CLI detection";
+    in-out property <string> progress-detail: "";
+
+    // Sidebar summary box
+    in-out property <string> connected-summary: "0 connected · 2 local · 9 cloud";
+    in-out property <string> burn-summary: "Est. burn: $0.00/h";
+    in-out property <string> last-sync-text: "Last sync: never";
+
+    // Update & Release Notes modal
+    in-out property <bool> update-available: false;
+    in-out property <string> current-version: "0.1.0";
+    in-out property <string> latest-version: "0.1.0";
+    in-out property <string> update-sha256: "SHA-256 verified against GitHub Release manifest";
+    in-out property <string> release-notes: "LLM Usage Board v0.1.0\n\n• Live local CLI quota monitoring (Codex CLI, Antigravity)\n• 9 Cloud LLM API usage & billing trackers with DPAPI-encrypted secret storage\n• 24h / 7d SQLite history sparklines and burn-rate alerts\n• Windows 11 Fluent 4-mode theme system (System, Light, Dark, Dark Blue) with DWM titlebar sync\n• 1-click SHA-256 verified GitHub Release updater";
+    in-out property <bool> update-downloading: false;
+    in-out property <bool> show-update-modal: false;
+    in-out property <bool> show-more-menu: false;
+
+    // Floating command bar hint state
+    private property <string> command-hint: "";
+    private property <bool> show-command-hint: command-hint != "" && !show-update-modal && !show-more-menu;
+
+    // Models bound by Rust core
+    in-out property <[SidebarProviderItem]> local-sidebar-items: [
+        {
+            id: "codex",
+            name: "Codex",
+            kind: ProviderKind.LocalCli,
+            enabled: true,
+            connected: false,
+            status-text: "Auto",
+            status-tone: Tone.Drive,
+            summary-badge: "Local",
+        },
+        {
+            id: "antigravity",
+            name: "Antigravity",
+            kind: ProviderKind.LocalCli,
+            enabled: true,
+            connected: false,
+            status-text: "Auto",
+            status-tone: Tone.Drive,
+            summary-badge: "Local",
+        },
+    ];
+
+    in-out property <[SidebarProviderItem]> cloud-sidebar-items: [
+        { id: "openai", name: "OpenAI", kind: ProviderKind.CloudApi, enabled: false, connected: false, status-text: "Not Set", status-tone: Tone.Neutral, summary-badge: "" },
+        { id: "anthropic", name: "Anthropic", kind: ProviderKind.CloudApi, enabled: false, connected: false, status-text: "Not Set", status-tone: Tone.Neutral, summary-badge: "" },
+        { id: "gemini", name: "Gemini", kind: ProviderKind.CloudApi, enabled: false, connected: false, status-text: "Not Set", status-tone: Tone.Neutral, summary-badge: "" },
+        { id: "openrouter", name: "OpenRouter", kind: ProviderKind.CloudApi, enabled: false, connected: false, status-text: "Not Set", status-tone: Tone.Neutral, summary-badge: "" },
+        { id: "xai", name: "xAI", kind: ProviderKind.CloudApi, enabled: false, connected: false, status-text: "Not Set", status-tone: Tone.Neutral, summary-badge: "" },
+        { id: "deepseek", name: "DeepSeek", kind: ProviderKind.CloudApi, enabled: false, connected: false, status-text: "Not Set", status-tone: Tone.Neutral, summary-badge: "" },
+        { id: "mistral", name: "Mistral", kind: ProviderKind.CloudApi, enabled: false, connected: false, status-text: "Not Set", status-tone: Tone.Neutral, summary-badge: "" },
+        { id: "groq", name: "Groq", kind: ProviderKind.CloudApi, enabled: false, connected: false, status-text: "Not Set", status-tone: Tone.Neutral, summary-badge: "" },
+        { id: "github-models", name: "GitHub Models", kind: ProviderKind.CloudApi, enabled: false, connected: false, status-text: "Not Set", status-tone: Tone.Neutral, summary-badge: "" },
+    ];
+
+    // Dynamic Board rows: ONLY connected/configured providers populated here
+    in-out property <[UsageBoardRow]> board-rows: [];
+
+    // Local CLI configurations (Providers tab)
+    in-out property <[LocalCliConfig]> local-providers: [
+        {
+            id: "codex",
+            name: "Codex",
+            path-hint: "~/.codex/ · %CODEX_HOME% · ~/.cache/codex-runtimes/",
+            auto-detect: true,
+            detected: false,
+            status-text: "Pending Scan",
+            status-tone: Tone.Drive,
+            detected-detail: "Auto-detects local Codex CLI auth & session usage windows",
+        },
+        {
+            id: "antigravity",
+            name: "Antigravity",
+            path-hint: "~/.gemini/antigravity/",
+            auto-detect: true,
+            detected: false,
+            status-text: "Pending Scan",
+            status-tone: Tone.Drive,
+            detected-detail: "Auto-detects local Antigravity quota state",
+        },
+    ];
+
+    // All 9 Cloud API key entries (Providers tab)
+    in-out property <[CloudProviderConfig]> cloud-providers: [
+        { id: "openai", name: "OpenAI", env-hint: "OPENAI_API_KEY", key-prefix-hint: "sk-... or sk-proj-...", masked-key: "", has-saved-key: false, enabled: false, status-text: "Not Set", status-tone: Tone.Neutral, last-tested: "Never tested" },
+        { id: "anthropic", name: "Anthropic", env-hint: "ANTHROPIC_API_KEY", key-prefix-hint: "sk-ant-...", masked-key: "", has-saved-key: false, enabled: false, status-text: "Not Set", status-tone: Tone.Neutral, last-tested: "Never tested" },
+        { id: "gemini", name: "Gemini", env-hint: "GEMINI_API_KEY", key-prefix-hint: "AIza...", masked-key: "", has-saved-key: false, enabled: false, status-text: "Not Set", status-tone: Tone.Neutral, last-tested: "Never tested" },
+        { id: "openrouter", name: "OpenRouter", env-hint: "OPENROUTER_API_KEY", key-prefix-hint: "sk-or-v1-...", masked-key: "", has-saved-key: false, enabled: false, status-text: "Not Set", status-tone: Tone.Neutral, last-tested: "Never tested" },
+        { id: "xai", name: "xAI", env-hint: "XAI_API_KEY", key-prefix-hint: "xai-...", masked-key: "", has-saved-key: false, enabled: false, status-text: "Not Set", status-tone: Tone.Neutral, last-tested: "Never tested" },
+        { id: "deepseek", name: "DeepSeek", env-hint: "DEEPSEEK_API_KEY", key-prefix-hint: "sk-...", masked-key: "", has-saved-key: false, enabled: false, status-text: "Not Set", status-tone: Tone.Neutral, last-tested: "Never tested" },
+        { id: "mistral", name: "Mistral", env-hint: "MISTRAL_API_KEY", key-prefix-hint: "mistral key", masked-key: "", has-saved-key: false, enabled: false, status-text: "Not Set", status-tone: Tone.Neutral, last-tested: "Never tested" },
+        { id: "groq", name: "Groq", env-hint: "GROQ_API_KEY", key-prefix-hint: "gsk_...", masked-key: "", has-saved-key: false, enabled: false, status-text: "Not Set", status-tone: Tone.Neutral, last-tested: "Never tested" },
+        { id: "github-models", name: "GitHub Models", env-hint: "GITHUB_TOKEN", key-prefix-hint: "ghp_... or github_pat_...", masked-key: "", has-saved-key: false, enabled: false, status-text: "Not Set", status-tone: Tone.Neutral, last-tested: "Never tested" },
+    ];
+
+    // History view models
+    in-out property <[HistorySeries]> history-series: [];
+
+    // Help cards by section
+    private property <[HelpCardItem]> help-api-cards: [
+        {
+            title: "OpenAI, Anthropic & xAI Keys",
+            badge: "Rate-Limit & Usage",
+            badge-tone: Tone.Imported,
+            body: "Enter your provider API key to monitor live rate-limit headers (RPM/TPM headroom) and account status. All keys are encrypted at rest with Windows DPAPI before being stored.",
+            example: "OpenAI: platform.openai.com/api-keys  |  Anthropic: console.anthropic.com/settings/keys\nxAI: console.x.ai",
+        },
+        {
+            title: "OpenRouter & DeepSeek Balance Endpoints",
+            badge: "Direct Balance",
+            badge-tone: Tone.Success,
+            body: "OpenRouter (/api/v1/credits) and DeepSeek (/user/balance) expose remaining credit and balance totals directly from your inference API key.",
+            example: "OpenRouter: openrouter.ai/settings/keys (sk-or-v1-...)\nDeepSeek: platform.deepseek.com/api_keys",
+        },
+        {
+            title: "Gemini, Mistral, Groq & GitHub Models",
+            badge: "Headers & Quotas",
+            badge-tone: Tone.Drive,
+            body: "Generate a standard API key (or GitHub PAT for GitHub Models) to track live request/token limits and reset countdowns in the Usage Board.",
+            example: "Gemini: aistudio.google.com/apikey  |  Mistral: console.mistral.ai/api-keys\nGroq: console.groq.com/keys  |  GitHub Models: github.com/settings/tokens",
+        },
+    ];
+
+    private property <[HelpCardItem]> help-local-cards: [
+        {
+            title: "Codex Local State & Quota Windows",
+            badge: "Local CLI",
+            badge-tone: Tone.Drive,
+            body: "When Local CLI auto-detection is enabled, Usage Board inspects Codex local session files and runtime cache read-only without invoking external shells.",
+            example: "%USERPROFILE%\\.codex\\  |  %CODEX_HOME%  |  %USERPROFILE%\\.cache\\codex-runtimes\\",
+        },
+        {
+            title: "Antigravity Local Quota State",
+            badge: "Local CLI",
+            badge-tone: Tone.Drive,
+            body: "Antigravity stores local quota and session state under your user profile. Enable Auto-Detect in the Providers tab to surface active local windows on the Board.",
+            example: "%USERPROFILE%\\.gemini\\antigravity\\",
+        },
+        {
+            title: "Zero-Conflict Read-Only Inspection",
+            badge: "Safe Polling",
+            badge-tone: Tone.Teal,
+            body: "Local CLI monitors read files with shared read access and apply request-ID guards so background refreshes never lock CLI files or overwrite newer responses.",
+            example: "Toggle individual CLI monitors anytime using the left sidebar checkboxes or Providers tab.",
+        },
+    ];
+
+    private property <[HelpCardItem]> help-alerts-cards: [
+        {
+            title: "Burn-Rate Thresholds & Windows Toasts",
+            badge: "Alerts",
+            badge-tone: Tone.Warning,
+            body: "Each connected provider calculates hourly burn rate from recent snapshots. When projected depletion crosses warning or critical thresholds, the Status pill turns amber or red and triggers a notification.",
+            example: "Green = Healthy headroom  |  Amber = Burn > threshold  |  Red = Near limit / Auth error",
+        },
+        {
+            title: "System Tray & Background Polling",
+            badge: "Tray",
+            badge-tone: Tone.Teal,
+            body: "Use the More (...) menu or window close behavior to minimize to the Windows notification area. Left-clicking the tray icon restores the Board; right-clicking provides quick Refresh and Exit actions.",
+            example: "Background polls use jittered backoff on 429/5xx responses and can be canceled anytime.",
+        },
+    ];
+
+    private property <[HelpCardItem]> help-theme-cards: [
+        {
+            title: "4 Persisted Fluent Themes + Windows DWM Sync",
+            badge: "System / Light / Dark / Dark Blue",
+            badge-tone: Tone.Accent,
+            body: "Click the gold sun icon in the top-right Command Bar (or pick directly from the More menu) to switch between System, Light, Dark, and Dark Blue. Both the native Windows titlebar and all controls synchronize immediately.",
+            example: "Dark Blue uses a deep slate-navy canvas (#0f172a) paired with #18233a cards and #007acc focus accents.",
+        },
+        {
+            title: "Keyboard Shortcuts",
+            badge: "Productivity",
+            badge-tone: Tone.Neutral,
+            body: "Navigate and control the Usage Board without lifting your hands from the keyboard.",
+            example: "F5 / Ctrl+R: Refresh all connected providers  |  F1: Open Help  |  Esc: Close modal or menu",
+        },
+        {
+            title: "Licensing & Attribution",
+            badge: "MIT + Slint Royalty-Free 2.0",
+            badge-tone: Tone.Success,
+            body: "LLM Usage Board is licensed under the MIT License. The native desktop UI is built with Slint under the Slint Royalty-Free License 2.0 (https://slint.dev). All other Rust dependencies use permissive MIT / Apache-2.0 / BSD licenses.",
+            example: "See LICENSE and THIRD_PARTY_LICENSES.md in the repository for full details.",
+        },
+    ];
+
+    // Callbacks wired by Rust (src/main.rs / src/ui)
+    callback refresh-all();
+    callback cancel-refresh();
+    callback theme-changed(ThemeMode);
+    callback sidebar-provider-toggled(string, bool);
+    callback sidebar-provider-selected(string);
+    callback board-filter-changed(string, int);
+    callback sort-requested(SortColumn, bool);
+    callback board-row-selected(string);
+    callback board-row-activated(string);
+    callback save-cloud-key(string, string);
+    callback test-cloud-key(string, string);
+    callback clear-cloud-key(string);
+    callback toggle-cloud-enabled(string, bool);
+    callback toggle-local-cli(string, bool);
+    callback scan-local-cli(string);
+    callback detect-all-local-clis();
+    callback history-window-changed(int);
+    callback refresh-history();
+    callback export-history-csv();
+    callback check-for-updates();
+    callback install-update();
+    callback minimize-to-tray();
+    callback quit-app();
+
+    init => {
+        WidgetPalette.color-scheme = Palette.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    function cycle-theme() {
+        if (Palette.mode == ThemeMode.System) {
+            Palette.mode = ThemeMode.Light;
+        } else if (Palette.mode == ThemeMode.Light) {
+            Palette.mode = ThemeMode.Dark;
+        } else if (Palette.mode == ThemeMode.Dark) {
+            Palette.mode = ThemeMode.DarkBlue;
+        } else {
+            Palette.mode = ThemeMode.System;
+        }
+        root.theme-changed(Palette.mode);
+    }
+
+    function set-theme(m: ThemeMode) {
+        Palette.mode = m;
+        root.theme-changed(m);
+    }
+
+    function toggle-sort(col: SortColumn) {
+        if (root.sort-column == col) {
+            root.sort-ascending = !root.sort-ascending;
+        } else {
+            root.sort-column = col;
+            root.sort-ascending = true;
+        }
+        root.sort-requested(root.sort-column, root.sort-ascending);
+    }
+
+    pure function sort-indicator(col: SortColumn) -> string {
+        if (root.sort-column != col) { return ""; }
+        return root.sort-ascending ? " ▲" : " ▼";
+    }
+
+    root-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (root.show-update-modal) {
+                    root.show-update-modal = false;
+                    return accept;
+                }
+                if (root.show-more-menu) {
+                    root.show-more-menu = false;
+                    return accept;
+                }
+            }
+            if (event.text == Key.F1) {
+                root.active-tab = ActiveTab.Help;
+                root.show-more-menu = false;
+                return accept;
+            }
+            if (event.text == Key.F5 || (event.modifiers.control && (event.text == "r" || event.text == "R"))) {
+                root.refresh-all();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            spacing: 0px;
+
+            // =========================================================================
+            // BAND 1: TOP COMMAND BAR (46px, header-bg, 1px bottom border)
+            // Bottom-anchored 36px tab buttons at y: 10px (6px top radius, 0px bottom)
+            // =========================================================================
+            Rectangle {
+                height: 46px;
+                background: Palette.header-bg;
+
+                // Full-width 1px bottom divider at y: 45px
+                Rectangle {
+                    x: 0px;
+                    y: 45px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Palette.border;
+                }
+
+                // Bottom-anchored button row (y: 10px, height: 36px, padding: 0 10px, spacing: 4px)
+                HorizontalLayout {
+                    x: 0px;
+                    y: 10px;
+                    width: parent.width;
+                    height: 36px;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 4px;
+
+                    CommandTabButton {
+                        label: "Board";
+                        icon: IconGlyph.Board;
+                        icon-tint: Palette.drive;
+                        active: root.active-tab == ActiveTab.Board;
+                        hint: "Live connected providers, quota headroom, burn rate & 24h sparklines";
+                        clicked => {
+                            root.active-tab = ActiveTab.Board;
+                            root.show-more-menu = false;
+                        }
+                        hovered(inside, h) => {
+                            root.command-hint = inside ? h : "";
+                        }
+                    }
+
+                    CommandTabButton {
+                        label: "Providers";
+                        icon: IconGlyph.Providers;
+                        icon-tint: Palette.imported;
+                        active: root.active-tab == ActiveTab.Providers;
+                        hint: "Configure all 9 cloud API keys (DPAPI masked) & local CLI auto-detection";
+                        clicked => {
+                            root.active-tab = ActiveTab.Providers;
+                            root.show-more-menu = false;
+                        }
+                        hovered(inside, h) => {
+                            root.command-hint = inside ? h : "";
+                        }
+                    }
+
+                    CommandTabButton {
+                        label: "History";
+                        icon: IconGlyph.History;
+                        icon-tint: Palette.teal;
+                        active: root.active-tab == ActiveTab.History;
+                        hint: "24-hour and 7-day SQLite usage trends and burn-rate sparklines";
+                        clicked => {
+                            root.active-tab = ActiveTab.History;
+                            root.show-more-menu = false;
+                        }
+                        hovered(inside, h) => {
+                            root.command-hint = inside ? h : "";
+                        }
+                    }
+
+                    CommandTabButton {
+                        label: "Help";
+                        icon: IconGlyph.Help;
+                        icon-tint: Palette.accent;
+                        active: root.active-tab == ActiveTab.Help;
+                        hint: "Where to find cloud API keys, local CLI quota paths, alerts & shortcuts (F1)";
+                        clicked => {
+                            root.active-tab = ActiveTab.Help;
+                            root.show-more-menu = false;
+                        }
+                        hovered(inside, h) => {
+                            root.command-hint = inside ? h : "";
+                        }
+                    }
+
+                    // Flex spacer pushing utility cluster to the right
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        background: transparent;
+                    }
+
+                    // Green Update indicator button (visible only when update-available)
+                    if root.update-available : CommandTabButton {
+                        label: "Update v" + root.latest-version;
+                        icon: IconGlyph.Update;
+                        tone: Tone.Success;
+                        hint: "Update available — click to review release notes and SHA-256 verification";
+                        clicked => {
+                            root.show-more-menu = false;
+                            root.show-update-modal = true;
+                        }
+                        hovered(inside, h) => {
+                            root.command-hint = inside ? h : "";
+                        }
+                    }
+
+                    // Theme toggle (warm gold icon)
+                    CommandTabButton {
+                        label: Palette.mode-label(Palette.mode);
+                        icon: IconGlyph.Theme;
+                        icon-tint: Palette.folder;
+                        hint: "Theme: " + Palette.mode-label(Palette.mode) + " — click to cycle System / Light / Dark / Dark Blue";
+                        clicked => {
+                            root.show-more-menu = false;
+                            root.cycle-theme();
+                        }
+                        hovered(inside, h) => {
+                            root.command-hint = inside ? h : "";
+                        }
+                    }
+
+                    // More (...) button
+                    CommandTabButton {
+                        label: "";
+                        icon: IconGlyph.More;
+                        icon-only: true;
+                        icon-tint: Palette.fg;
+                        hint: "More actions — refresh, updates, theme picker, tray & app info";
+                        clicked => {
+                            root.show-more-menu = !root.show-more-menu;
+                        }
+                        hovered(inside, h) => {
+                            root.command-hint = inside ? h : "";
+                        }
+                    }
+
+                    // Help (?) button
+                    CommandTabButton {
+                        label: "";
+                        icon: IconGlyph.Help;
+                        icon-only: true;
+                        icon-tint: Palette.accent;
+                        hint: "Open in-app Help Guide (F1)";
+                        clicked => {
+                            root.show-more-menu = false;
+                            root.active-tab = ActiveTab.Help;
+                        }
+                        hovered(inside, h) => {
+                            root.command-hint = inside ? h : "";
+                        }
+                    }
+                }
+            }
+
+            // =========================================================================
+            // BAND 2: STATUS & PROGRESS STRIP (31px, bg)
+            // 138px x 5px Meter, status text, % + ETA, and Cancel button
+            // =========================================================================
+            Rectangle {
+                height: 31px;
+                background: Palette.bg;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        width: 138px;
+                        height: parent.height;
+
+                        Meter {
+                            x: 0px;
+                            y: (parent.height - self.height) / 2;
+                            width: 138px;
+                            progress: root.poll-progress;
+                            fill-color: root.is-polling ? Palette.accent : Palette.teal;
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status-text;
+                        color: Palette.muted;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if root.is-polling || root.progress-detail != "" : Text {
+                        text: root.progress-detail != "" ? root.progress-detail : (Math.round(root.poll-progress * 100) + "% · polling…");
+                        color: Palette.fg;
+                        font-size: 12px;
+                        font-family: "Cascadia Mono";
+                        vertical-alignment: center;
+                    }
+
+                    if root.is-polling : Rectangle {
+                        width: cancel-btn.preferred-width;
+                        height: parent.height;
+
+                        cancel-btn := ActionButton {
+                            x: 0px;
+                            y: (parent.height - self.height) / 2;
+                            control-height: 23px;
+                            label: "Cancel";
+                            tone: Tone.Danger;
+                            clicked => { root.cancel-refresh(); }
+                        }
+                    }
+                }
+            }
+
+            // =========================================================================
+            // BAND 3: SPLIT-CARD WORKSPACE (flex: 1, 8px outer padding, 8px gap)
+            // =========================================================================
+            HorizontalLayout {
+                vertical-stretch: 1;
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 2px;
+                padding-bottom: 8px;
+                spacing: 8px;
+
+                // ---------------------------------------------------------------------
+                // LEFT SIDEBAR CARD (~270px)
+                // ---------------------------------------------------------------------
+                Rectangle {
+                    width: 270px;
+                    background: Palette.surface;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Palette.border;
+
+                    VerticalLayout {
+                        padding: 9px;
+                        spacing: 6px;
+
+                        // Sidebar header
+                        HorizontalLayout {
+                            height: 24px;
+                            spacing: 6px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Sources";
+                                color: Palette.fg;
+                                font-size: 13.5px;
+                                font-weight: 650;
+                                vertical-alignment: center;
+                            }
+
+                            SemanticPill {
+                                text: root.board-rows.length + " live";
+                                tone: root.board-rows.length > 0 ? Tone.Success : Tone.Neutral;
+                                dot: root.board-rows.length > 0;
+                            }
+                        }
+
+                        // Grouped provider list (Local CLI cyan bar + Cloud API violet bar)
+                        sidebar-scroll := ScrollView {
+                            vertical-stretch: 1;
+                            content-width: self.visible-width;
+                            content-height: max(self.visible-height, sidebar-list.preferred-height + 6px);
+
+                            sidebar-list := VerticalLayout {
+                                width: sidebar-scroll.visible-width;
+                                spacing: 3px;
+
+                                GroupHeader {
+                                    title: "Local CLI";
+                                    count-text: root.local-sidebar-items.length;
+                                    kind: ProviderKind.LocalCli;
+                                }
+
+                                for item in root.local-sidebar-items : SidebarProviderRow {
+                                    name: item.name;
+                                    checked: item.enabled;
+                                    selected: root.selected-provider-id == item.id;
+                                    badge-text: item.status-text;
+                                    badge-tone: item.status-tone;
+                                    live-dot: item.connected;
+                                    toggled(val) => {
+                                        root.sidebar-provider-toggled(item.id, val);
+                                    }
+                                    clicked => {
+                                        root.selected-provider-id = item.id;
+                                        root.sidebar-provider-selected(item.id);
+                                    }
+                                }
+
+                                Rectangle { height: 4px; background: transparent; }
+
+                                GroupHeader {
+                                    title: "Cloud API";
+                                    count-text: root.cloud-sidebar-items.length;
+                                    kind: ProviderKind.CloudApi;
+                                }
+
+                                for item in root.cloud-sidebar-items : SidebarProviderRow {
+                                    name: item.name;
+                                    checked: item.enabled;
+                                    selected: root.selected-provider-id == item.id;
+                                    badge-text: item.status-text;
+                                    badge-tone: item.status-tone;
+                                    live-dot: item.connected;
+                                    toggled(val) => {
+                                        root.sidebar-provider-toggled(item.id, val);
+                                    }
+                                    clicked => {
+                                        root.selected-provider-id = item.id;
+                                        root.sidebar-provider-selected(item.id);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Bottom inset surface-readonly summary box
+                        Rectangle {
+                            background: Palette.surface-readonly;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 4px;
+
+                                Text {
+                                    text: root.connected-summary;
+                                    color: Palette.fg;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: root.burn-summary;
+                                    color: Palette.muted;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: root.last-sync-text;
+                                    color: Palette.muted;
+                                    font-size: 11.5px;
+                                    font-family: "Cascadia Mono";
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---------------------------------------------------------------------
+                // RIGHT MAIN CARD (flex: 1)
+                // ---------------------------------------------------------------------
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: Palette.surface;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Palette.border;
+
+                    // -----------------------------------------------------------------
+                    // TAB 1: BOARD (Dynamic connected/configured providers + sparklines)
+                    // -----------------------------------------------------------------
+                    if root.active-tab == ActiveTab.Board : VerticalLayout {
+                        padding: 8px;
+                        spacing: 7px;
+
+                        // Filter & Refresh bar (all controls 30px height)
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 6px;
+
+                            board-search := FluentTextInput {
+                                horizontal-stretch: 1;
+                                text <=> root.board-filter-text;
+                                placeholder: "Filter connected providers or models...";
+                                edited(txt) => {
+                                    root.board-filter-changed(txt, root.origin-filter-mode);
+                                }
+                            }
+
+                            Rectangle {
+                                width: chip-row.preferred-width;
+                                height: 30px;
+
+                                chip-row := HorizontalLayout {
+                                    y: 4px;
+                                    height: 22px;
+                                    spacing: 4px;
+
+                                    ChipPill {
+                                        label: "All";
+                                        tone: Tone.Accent;
+                                        active: root.origin-filter-mode == 0;
+                                        clicked => {
+                                            root.origin-filter-mode = 0;
+                                            root.board-filter-changed(root.board-filter-text, 0);
+                                        }
+                                    }
+
+                                    ChipPill {
+                                        label: "Local CLI";
+                                        tone: Tone.Drive;
+                                        active: root.origin-filter-mode == 1;
+                                        dismissible: root.origin-filter-mode == 1;
+                                        clicked => {
+                                            root.origin-filter-mode = root.origin-filter-mode == 1 ? 0 : 1;
+                                            root.board-filter-changed(root.board-filter-text, root.origin-filter-mode);
+                                        }
+                                    }
+
+                                    ChipPill {
+                                        label: "Cloud API";
+                                        tone: Tone.Imported;
+                                        active: root.origin-filter-mode == 2;
+                                        dismissible: root.origin-filter-mode == 2;
+                                        clicked => {
+                                            root.origin-filter-mode = root.origin-filter-mode == 2 ? 0 : 2;
+                                            root.board-filter-changed(root.board-filter-text, root.origin-filter-mode);
+                                        }
+                                    }
+
+                                    if root.board-filter-text != "" : ChipPill {
+                                        label: "\"" + root.board-filter-text + "\"";
+                                        tone: Tone.Teal;
+                                        active: true;
+                                        dismissible: true;
+                                        clicked => {
+                                            root.board-filter-text = "";
+                                            root.board-filter-changed("", root.origin-filter-mode);
+                                        }
+                                    }
+                                }
+                            }
+
+                            ActionButton {
+                                label: root.is-polling ? "Polling..." : "Refresh";
+                                icon: IconGlyph.Refresh;
+                                has-icon: true;
+                                primary: true;
+                                enabled: !root.is-polling;
+                                clicked => { root.refresh-all(); }
+                            }
+                        }
+
+                        // Sortable 29px zebra-striped grid frame
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            clip: true;
+
+                            VerticalLayout {
+                                spacing: 0px;
+
+                                // Sticky 29px Sortable Grid Header
+                                Rectangle {
+                                    height: 29px;
+                                    background: Palette.header-bg;
+
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 28px;
+                                        width: parent.width;
+                                        height: 1px;
+                                        background: Palette.border;
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 22px;
+                                        spacing: 8px;
+
+                                        // Column 0: Provider (stretch)
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            min-width: 130px;
+                                            height: 28px;
+                                            background: h0.has-hover ? Palette.surface-hover : transparent;
+                                            border-radius: 3px;
+                                            h0 := TouchArea {
+                                                mouse-cursor: MouseCursor.pointer;
+                                                clicked => { root.toggle-sort(SortColumn.Provider); }
+                                            }
+                                            Text {
+                                                x: 4px;
+                                                width: parent.width - 8px;
+                                                height: parent.height;
+                                                text: "Provider" + root.sort-indicator(SortColumn.Provider);
+                                                color: root.sort-column == SortColumn.Provider ? Palette.fg : Palette.muted;
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        // Column 1: Model / Tier
+                                        Rectangle {
+                                            width: 145px;
+                                            height: 28px;
+                                            background: h1.has-hover ? Palette.surface-hover : transparent;
+                                            border-radius: 3px;
+                                            h1 := TouchArea {
+                                                mouse-cursor: MouseCursor.pointer;
+                                                clicked => { root.toggle-sort(SortColumn.ModelTier); }
+                                            }
+                                            Text {
+                                                x: 4px;
+                                                width: parent.width - 8px;
+                                                height: parent.height;
+                                                text: "Model / Tier" + root.sort-indicator(SortColumn.ModelTier);
+                                                color: root.sort-column == SortColumn.ModelTier ? Palette.fg : Palette.muted;
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        // Column 2: Used (right-aligned)
+                                        Rectangle {
+                                            width: 88px;
+                                            height: 28px;
+                                            background: h2.has-hover ? Palette.surface-hover : transparent;
+                                            border-radius: 3px;
+                                            h2 := TouchArea {
+                                                mouse-cursor: MouseCursor.pointer;
+                                                clicked => { root.toggle-sort(SortColumn.Used); }
+                                            }
+                                            Text {
+                                                x: 4px;
+                                                width: parent.width - 8px;
+                                                height: parent.height;
+                                                text: "Used" + root.sort-indicator(SortColumn.Used);
+                                                color: root.sort-column == SortColumn.Used ? Palette.fg : Palette.muted;
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        // Column 3: Limit (right-aligned)
+                                        Rectangle {
+                                            width: 88px;
+                                            height: 28px;
+                                            background: h3.has-hover ? Palette.surface-hover : transparent;
+                                            border-radius: 3px;
+                                            h3 := TouchArea {
+                                                mouse-cursor: MouseCursor.pointer;
+                                                clicked => { root.toggle-sort(SortColumn.Limit); }
+                                            }
+                                            Text {
+                                                x: 4px;
+                                                width: parent.width - 8px;
+                                                height: parent.height;
+                                                text: "Limit" + root.sort-indicator(SortColumn.Limit);
+                                                color: root.sort-column == SortColumn.Limit ? Palette.fg : Palette.muted;
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        // Column 4: Burn/h (right-aligned)
+                                        Rectangle {
+                                            width: 84px;
+                                            height: 28px;
+                                            background: h4.has-hover ? Palette.surface-hover : transparent;
+                                            border-radius: 3px;
+                                            h4 := TouchArea {
+                                                mouse-cursor: MouseCursor.pointer;
+                                                clicked => { root.toggle-sort(SortColumn.BurnRate); }
+                                            }
+                                            Text {
+                                                x: 4px;
+                                                width: parent.width - 8px;
+                                                height: parent.height;
+                                                text: "Burn/h" + root.sort-indicator(SortColumn.BurnRate);
+                                                color: root.sort-column == SortColumn.BurnRate ? Palette.fg : Palette.muted;
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        // Column 5: Reset (right-aligned)
+                                        Rectangle {
+                                            width: 86px;
+                                            height: 28px;
+                                            background: h5.has-hover ? Palette.surface-hover : transparent;
+                                            border-radius: 3px;
+                                            h5 := TouchArea {
+                                                mouse-cursor: MouseCursor.pointer;
+                                                clicked => { root.toggle-sort(SortColumn.Reset); }
+                                            }
+                                            Text {
+                                                x: 4px;
+                                                width: parent.width - 8px;
+                                                height: parent.height;
+                                                text: "Reset" + root.sort-indicator(SortColumn.Reset);
+                                                color: root.sort-column == SortColumn.Reset ? Palette.fg : Palette.muted;
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        // Column 6: Status
+                                        Rectangle {
+                                            width: 114px;
+                                            height: 28px;
+                                            background: h6.has-hover ? Palette.surface-hover : transparent;
+                                            border-radius: 3px;
+                                            h6 := TouchArea {
+                                                mouse-cursor: MouseCursor.pointer;
+                                                clicked => { root.toggle-sort(SortColumn.Status); }
+                                            }
+                                            Text {
+                                                x: 4px;
+                                                width: parent.width - 8px;
+                                                height: parent.height;
+                                                text: "Status" + root.sort-indicator(SortColumn.Status);
+                                                color: root.sort-column == SortColumn.Status ? Palette.fg : Palette.muted;
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        // Column 7: 24h Sparkline
+                                        Rectangle {
+                                            width: 96px;
+                                            height: 28px;
+                                            Text {
+                                                x: 4px;
+                                                width: parent.width - 8px;
+                                                height: parent.height;
+                                                text: "24h Trend";
+                                                color: Palette.muted;
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Empty state when 0 connected providers
+                                if root.board-rows.length == 0 : Rectangle {
+                                    vertical-stretch: 1;
+                                    background: Palette.surface;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 10px;
+                                        padding: 24px;
+
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            FluentIcon {
+                                                size: 28px;
+                                                glyph: IconGlyph.Board;
+                                                ink: Palette.drive;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "No connected or configured providers yet";
+                                            color: Palette.fg;
+                                            font-size: 15px;
+                                            font-weight: 650;
+                                            horizontal-alignment: center;
+                                        }
+
+                                        Text {
+                                            text: "Only active local CLIs and configured cloud API providers appear on the Board.\nAdd API keys or run Local CLI auto-detection in the Providers tab.";
+                                            color: Palette.muted;
+                                            font-size: 13px;
+                                            horizontal-alignment: center;
+                                            wrap: word-wrap;
+                                        }
+
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            spacing: 8px;
+
+                                            ActionButton {
+                                                label: "Configure Providers";
+                                                icon: IconGlyph.Providers;
+                                                has-icon: true;
+                                                primary: true;
+                                                clicked => { root.active-tab = ActiveTab.Providers; }
+                                            }
+
+                                            ActionButton {
+                                                label: "Detect Local CLIs";
+                                                icon: IconGlyph.Search;
+                                                has-icon: true;
+                                                tone: Tone.Drive;
+                                                clicked => { root.detect-all-local-clis(); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Scrollable 29px zebra-striped rows
+                                if root.board-rows.length > 0 : board-scroll := ScrollView {
+                                    vertical-stretch: 1;
+                                    content-width: self.visible-width;
+                                    content-height: max(self.visible-height, board-rows-box.preferred-height);
+
+                                    board-rows-box := VerticalLayout {
+                                        width: board-scroll.visible-width;
+                                        spacing: 0px;
+
+                                        for row[idx] in root.board-rows : row-rect := Rectangle {
+                                            private property <bool> is-selected: root.selected-row-index == idx || root.selected-provider-id == row.id;
+
+                                            height: 29px;
+                                            clip: true;
+                                            background:
+                                                self.is-selected ? Palette.accent-pressed :
+                                                row-ta.has-hover ? Palette.surface-hover :
+                                                (mod(idx, 2) == 0 ? Palette.surface : Palette.surface-alt);
+
+                                            row-ta := TouchArea {
+                                                mouse-cursor: MouseCursor.pointer;
+                                                clicked => {
+                                                    root.selected-row-index = idx;
+                                                    root.selected-provider-id = row.id;
+                                                    root.board-row-selected(row.id);
+                                                }
+                                                double-clicked => {
+                                                    root.selected-row-index = idx;
+                                                    root.selected-provider-id = row.id;
+                                                    root.board-row-activated(row.id);
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 22px;
+                                                spacing: 8px;
+
+                                                // Col 0: Origin dot + Provider name
+                                                Rectangle {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 130px;
+                                                    height: 29px;
+
+                                                    Rectangle {
+                                                        x: 2px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        width: 7px;
+                                                        height: 7px;
+                                                        border-radius: 3.5px;
+                                                        background: row-rect.is-selected ? #ffffff :
+                                                            (row.kind == ProviderKind.LocalCli ? Palette.drive : Palette.imported);
+                                                    }
+
+                                                    Text {
+                                                        x: 15px;
+                                                        width: parent.width - 15px;
+                                                        height: parent.height;
+                                                        text: row.provider;
+                                                        color: row-rect.is-selected ? #ffffff : Palette.fg;
+                                                        font-size: 13px;
+                                                        font-weight: 500;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+
+                                                // Col 1: Model / Tier
+                                                Text {
+                                                    width: 145px;
+                                                    text: row.model-tier;
+                                                    color: row-rect.is-selected ? #ffffffdd : Palette.muted;
+                                                    font-size: 12.5px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+
+                                                // Col 2: Used (right-aligned)
+                                                Text {
+                                                    width: 88px;
+                                                    text: row.used-text;
+                                                    color: row-rect.is-selected ? #ffffff : Palette.fg;
+                                                    font-size: 12px;
+                                                    font-family: "Cascadia Mono";
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+
+                                                // Col 3: Limit (right-aligned)
+                                                Text {
+                                                    width: 88px;
+                                                    text: row.limit-text;
+                                                    color: row-rect.is-selected ? #ffffffdd : Palette.muted;
+                                                    font-size: 12px;
+                                                    font-family: "Cascadia Mono";
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+
+                                                // Col 4: Burn/h (right-aligned)
+                                                Text {
+                                                    width: 84px;
+                                                    text: row.burn-rate-text;
+                                                    color: row-rect.is-selected ? #ffffff : Palette.fg;
+                                                    font-size: 12px;
+                                                    font-family: "Cascadia Mono";
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+
+                                                // Col 5: Reset (right-aligned)
+                                                Text {
+                                                    width: 86px;
+                                                    text: row.reset-text;
+                                                    color: row-rect.is-selected ? #ffffffdd : Palette.muted;
+                                                    font-size: 12px;
+                                                    font-family: "Cascadia Mono";
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+
+                                                // Col 6: Status semantic pill with 6px dot
+                                                Rectangle {
+                                                    width: 114px;
+                                                    height: 29px;
+                                                    SemanticPill {
+                                                        x: 0px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        text: row.status-text;
+                                                        tone: row.status-tone;
+                                                        dot: true;
+                                                        selected: row-rect.is-selected;
+                                                    }
+                                                }
+
+                                                // Col 7: Compact 24h sparkline bars
+                                                Rectangle {
+                                                    width: 96px;
+                                                    height: 29px;
+                                                    SparklineBars {
+                                                        x: 0px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        width: parent.width;
+                                                        height: 18px;
+                                                        values: row.sparkline;
+                                                        bar-color: Palette.tone-ink(row.status-tone);
+                                                        selected: row-rect.is-selected;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Selected row inline detail & 24h sparkline footer bar
+                        if root.selected-row-index >= 0 && root.selected-row-index < root.board-rows.length : Rectangle {
+                            private property <UsageBoardRow> sel: root.board-rows[root.selected-row-index];
+
+                            background: Palette.surface-readonly;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+
+                            HorizontalLayout {
+                                padding: 8px;
+                                spacing: 14px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: sel.provider + " · " + sel.model-tier;
+                                            color: Palette.fg;
+                                            font-size: 13px;
+                                            font-weight: 650;
+                                            vertical-alignment: center;
+                                        }
+                                        SemanticPill {
+                                            text: sel.status-text;
+                                            tone: sel.status-tone;
+                                            dot: true;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Rectangle {
+                                            width: 160px;
+                                            height: 16px;
+                                            Meter {
+                                                x: 0px;
+                                                y: (parent.height - self.height) / 2;
+                                                width: 160px;
+                                                progress: sel.used-ratio;
+                                                fill-color: Palette.tone-ink(sel.status-tone);
+                                            }
+                                        }
+                                        Text {
+                                            text: "Used: " + sel.used-text + " / " + sel.limit-text + "  ·  Burn: " + sel.burn-rate-text + "  ·  Reset: " + sel.reset-text;
+                                            color: Palette.muted;
+                                            font-size: 12px;
+                                            font-family: "Cascadia Mono";
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    width: 240px;
+                                    spacing: 3px;
+
+                                    Text {
+                                        text: sel.sparkline-summary != "" ? sel.sparkline-summary : "Last 24h activity";
+                                        color: Palette.muted;
+                                        font-size: 11.5px;
+                                        horizontal-alignment: right;
+                                    }
+
+                                    SparklineBars {
+                                        width: 240px;
+                                        height: 24px;
+                                        values: sel.sparkline;
+                                        bar-color: Palette.tone-ink(sel.status-tone);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // -----------------------------------------------------------------
+                    // TAB 2: PROVIDERS (9 Masked Cloud API Keys + Local CLI Auto-Detect)
+                    // -----------------------------------------------------------------
+                    if root.active-tab == ActiveTab.Providers : VerticalLayout {
+                        padding: 8px;
+                        spacing: 7px;
+
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 8px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Configure Local CLI monitors and 9 Cloud LLM API keys (DPAPI encrypted at rest)";
+                                color: Palette.muted;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            ActionButton {
+                                label: "Detect Local CLIs";
+                                icon: IconGlyph.Search;
+                                has-icon: true;
+                                tone: Tone.Drive;
+                                clicked => { root.detect-all-local-clis(); }
+                            }
+
+                            ActionButton {
+                                label: "Refresh All";
+                                icon: IconGlyph.Refresh;
+                                has-icon: true;
+                                primary: true;
+                                enabled: !root.is-polling;
+                                clicked => { root.refresh-all(); }
+                            }
+                        }
+
+                        providers-scroll := ScrollView {
+                            vertical-stretch: 1;
+                            content-width: self.visible-width;
+                            content-height: max(self.visible-height, providers-body.preferred-height + 16px);
+
+                            providers-body := VerticalLayout {
+                                width: providers-scroll.visible-width;
+                                padding-right: 14px;
+                                spacing: 8px;
+
+                                // Group 1: Local CLI Auto-Detection
+                                GroupHeader {
+                                    title: "Local CLI Auto-Detection";
+                                    count-text: root.local-providers.length + " tools";
+                                    kind: ProviderKind.LocalCli;
+                                }
+
+                                for cli in root.local-providers : Rectangle {
+                                    background: Palette.surface-alt;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Palette.border;
+
+                                    HorizontalLayout {
+                                        padding: 9px;
+                                        spacing: 10px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 3px;
+
+                                            HorizontalLayout {
+                                                spacing: 8px;
+
+                                                FluentCheckBox {
+                                                    label: cli.name;
+                                                    checked: cli.auto-detect;
+                                                    toggled(val) => {
+                                                        root.toggle-local-cli(cli.id, val);
+                                                    }
+                                                }
+
+                                                SemanticPill {
+                                                    text: cli.status-text;
+                                                    tone: cli.status-tone;
+                                                    dot: cli.detected;
+                                                }
+                                            }
+
+                                            Text {
+                                                text: cli.path-hint + " — " + cli.detected-detail;
+                                                color: Palette.muted;
+                                                font-size: 12px;
+                                                font-family: "Cascadia Mono";
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: scan-cli-btn.preferred-width;
+                                            height: 40px;
+
+                                            scan-cli-btn := ActionButton {
+                                                x: 0px;
+                                                y: (parent.height - self.height) / 2;
+                                                label: "Scan";
+                                                icon: IconGlyph.Folder;
+                                                has-icon: true;
+                                                tone: Tone.Drive;
+                                                clicked => { root.scan-local-cli(cli.id); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle { height: 2px; background: transparent; }
+
+                                // Group 2: All 9 Cloud API Keys (Masked)
+                                GroupHeader {
+                                    title: "Cloud API Keys (9 Providers)";
+                                    count-text: root.cloud-providers.length + " APIs";
+                                    kind: ProviderKind.CloudApi;
+                                }
+
+                                for entry in root.cloud-providers : Rectangle {
+                                    background: Palette.surface-alt;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Palette.border;
+
+                                    VerticalLayout {
+                                        padding: 9px;
+                                        spacing: 6px;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+
+                                            FluentCheckBox {
+                                                label: entry.name;
+                                                checked: entry.enabled;
+                                                toggled(val) => {
+                                                    root.toggle-cloud-enabled(entry.id, val);
+                                                }
+                                            }
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: entry.env-hint;
+                                                color: Palette.muted;
+                                                font-size: 11.5px;
+                                                font-family: "Cascadia Mono";
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            Text {
+                                                text: entry.last-tested;
+                                                color: Palette.muted;
+                                                font-size: 11.5px;
+                                                vertical-alignment: center;
+                                            }
+
+                                            SemanticPill {
+                                                text: entry.status-text;
+                                                tone: entry.status-tone;
+                                                dot: entry.has-saved-key;
+                                            }
+                                        }
+
+                                        // Inline 30px control row: masked input + Save + Test + Clear
+                                        HorizontalLayout {
+                                            height: 30px;
+                                            spacing: 6px;
+
+                                            key-input := FluentTextInput {
+                                                horizontal-stretch: 1;
+                                                text: entry.masked-key;
+                                                masked: true;
+                                                monospace: true;
+                                                placeholder: "Enter API key (" + entry.key-prefix-hint + ")";
+                                                accepted(val) => {
+                                                    root.save-cloud-key(entry.id, val);
+                                                }
+                                            }
+
+                                            ActionButton {
+                                                label: "Save";
+                                                icon: IconGlyph.Save;
+                                                has-icon: true;
+                                                primary: true;
+                                                clicked => {
+                                                    root.save-cloud-key(entry.id, key-input.text);
+                                                }
+                                            }
+
+                                            ActionButton {
+                                                label: "Test";
+                                                icon: IconGlyph.Bolt;
+                                                has-icon: true;
+                                                tone: Tone.Teal;
+                                                clicked => {
+                                                    root.test-cloud-key(entry.id, key-input.text);
+                                                }
+                                            }
+
+                                            ActionButton {
+                                                label: "Clear";
+                                                icon: IconGlyph.Trash;
+                                                has-icon: true;
+                                                tone: Tone.Danger;
+                                                clicked => {
+                                                    key-input.text = "";
+                                                    root.clear-cloud-key(entry.id);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // -----------------------------------------------------------------
+                    // TAB 3: HISTORY (24h / 7d Summary & Sparkline View)
+                    // -----------------------------------------------------------------
+                    if root.active-tab == ActiveTab.History : VerticalLayout {
+                        padding: 8px;
+                        spacing: 7px;
+
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 6px;
+
+                            ActionButton {
+                                label: "24 Hours";
+                                tab: true;
+                                primary: root.history-window-days == 1;
+                                clicked => {
+                                    root.history-window-days = 1;
+                                    root.history-window-changed(1);
+                                }
+                            }
+
+                            ActionButton {
+                                label: "7 Days";
+                                tab: true;
+                                primary: root.history-window-days == 7;
+                                clicked => {
+                                    root.history-window-days = 7;
+                                    root.history-window-changed(7);
+                                }
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.history-window-days == 1 ?
+                                    "Hourly bucketed usage & burn-rate history (last 24 hours)" :
+                                    "Daily bucketed usage & burn-rate history (last 7 days)";
+                                color: Palette.muted;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            ActionButton {
+                                label: "Export CSV";
+                                icon: IconGlyph.Download;
+                                has-icon: true;
+                                clicked => { root.export-history-csv(); }
+                            }
+
+                            ActionButton {
+                                label: "Refresh History";
+                                icon: IconGlyph.Refresh;
+                                has-icon: true;
+                                primary: true;
+                                clicked => { root.refresh-history(); }
+                            }
+                        }
+
+                        if root.history-series.length == 0 : Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            background: Palette.surface-alt;
+
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 10px;
+                                padding: 24px;
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    FluentIcon {
+                                        size: 28px;
+                                        glyph: IconGlyph.History;
+                                        ink: Palette.teal;
+                                    }
+                                }
+
+                                Text {
+                                    text: "No usage history recorded yet";
+                                    color: Palette.fg;
+                                    font-size: 15px;
+                                    font-weight: 650;
+                                    horizontal-alignment: center;
+                                }
+
+                                Text {
+                                    text: "24h and 7d sparklines are populated automatically from local SQLite snapshots as connected providers are polled.";
+                                    color: Palette.muted;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    ActionButton {
+                                        label: "Poll Connected Providers";
+                                        icon: IconGlyph.Refresh;
+                                        has-icon: true;
+                                        primary: true;
+                                        clicked => { root.refresh-all(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.history-series.length > 0 : history-scroll := ScrollView {
+                            vertical-stretch: 1;
+                            content-width: self.visible-width;
+                            content-height: max(self.visible-height, history-body.preferred-height + 16px);
+
+                            history-body := VerticalLayout {
+                                width: history-scroll.visible-width;
+                                padding-right: 14px;
+                                spacing: 8px;
+
+                                for series in root.history-series : Rectangle {
+                                    background: Palette.surface-alt;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Palette.border;
+
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+
+                                            Text {
+                                                text: series.provider;
+                                                color: Palette.fg;
+                                                font-size: 14px;
+                                                font-weight: 650;
+                                                vertical-alignment: center;
+                                            }
+
+                                            SemanticPill {
+                                                text: series.kind == ProviderKind.LocalCli ? "Local CLI" : "Cloud API";
+                                                tone: series.kind == ProviderKind.LocalCli ? Tone.Drive : Tone.Imported;
+                                            }
+
+                                            Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                                            Text {
+                                                text: "24h: " + series.range-24h-total + "  ·  7d: " + series.range-7d-total + "  ·  Peak: " + series.peak-burn + "  ·  Avg: " + series.avg-burn;
+                                                color: Palette.muted;
+                                                font-size: 12px;
+                                                font-family: "Cascadia Mono";
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        SparklineBars {
+                                            height: 44px;
+                                            bar-spacing: 3px;
+                                            values: root.history-window-days == 1 ? series.bars-24h : series.bars-7d;
+                                            bar-color: Palette.tone-ink(series.status-tone);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // -----------------------------------------------------------------
+                    // TAB 4: HELP (Card-Based Guide inside surface-alt panel)
+                    // -----------------------------------------------------------------
+                    if root.active-tab == ActiveTab.Help : VerticalLayout {
+                        padding: 8px;
+                        spacing: 8px;
+
+                        // Section switcher row (ActionButton tab: true, 4px spacing)
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 4px;
+
+                            ActionButton {
+                                label: "API Keys (9 Providers)";
+                                tab: true;
+                                primary: root.help-section-index == 0;
+                                clicked => { root.help-section-index = 0; }
+                            }
+
+                            ActionButton {
+                                label: "Local CLI Quota Paths";
+                                tab: true;
+                                primary: root.help-section-index == 1;
+                                clicked => { root.help-section-index = 1; }
+                            }
+
+                            ActionButton {
+                                label: "Burn Alerts & Tray";
+                                tab: true;
+                                primary: root.help-section-index == 2;
+                                clicked => { root.help-section-index = 2; }
+                            }
+
+                            ActionButton {
+                                label: "Shortcuts & Themes";
+                                tab: true;
+                                primary: root.help-section-index == 3;
+                                clicked => { root.help-section-index = 3; }
+                            }
+
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                        }
+
+                        // surface-alt body panel (7px radius, 18px padding, 12px spacing)
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: Palette.surface-alt;
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: Palette.border;
+
+                            VerticalLayout {
+                                padding: 18px;
+                                spacing: 12px;
+
+                                Text {
+                                    text:
+                                        root.help-section-index == 0 ? "Finding & Configuring Cloud API Keys" :
+                                        root.help-section-index == 1 ? "Local CLI Quota Paths & Auto-Detection" :
+                                        root.help-section-index == 2 ? "Burn-Rate Alerts & Background Tray" :
+                                        "Themes, DWM Sync & Keyboard Shortcuts";
+                                    color: Palette.fg;
+                                    font-size: 20px;
+                                    font-weight: 650;
+                                    wrap: word-wrap;
+                                }
+
+                                help-scroll := ScrollView {
+                                    vertical-stretch: 1;
+                                    content-width: self.visible-width;
+                                    content-height: max(self.visible-height, help-cards-col.preferred-height + 16px);
+
+                                    help-cards-col := VerticalLayout {
+                                        width: help-scroll.visible-width;
+                                        padding-right: 14px;
+                                        spacing: 10px;
+
+                                        for card in (
+                                            root.help-section-index == 0 ? root.help-api-cards :
+                                            root.help-section-index == 1 ? root.help-local-cards :
+                                            root.help-section-index == 2 ? root.help-alerts-cards :
+                                            root.help-theme-cards
+                                        ) : Rectangle {
+                                            background: Palette.surface;
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Palette.border;
+
+                                            VerticalLayout {
+                                                padding: 12px;
+                                                spacing: 6px;
+
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+
+                                                    Text {
+                                                        text: card.title;
+                                                        color: Palette.fg;
+                                                        font-size: 14px;
+                                                        font-weight: 650;
+                                                        vertical-alignment: center;
+                                                    }
+
+                                                    if card.badge != "" : SemanticPill {
+                                                        text: card.badge;
+                                                        tone: card.badge-tone;
+                                                    }
+
+                                                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                                                }
+
+                                                Text {
+                                                    text: card.body;
+                                                    color: Palette.fg;
+                                                    font-size: 13px;
+                                                    wrap: word-wrap;
+                                                }
+
+                                                if card.example != "" : Text {
+                                                    text: card.example;
+                                                    color: Palette.accent;
+                                                    font-size: 12.5px;
+                                                    font-family: "Cascadia Mono";
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // FLOATING COMMAND BAR HOVER HINT (x: 12px, y: 75px, height: 27px)
+    // =========================================================================
+    if root.show-command-hint : Rectangle {
+        x: 12px;
+        y: 75px;
+        width: min(parent.width - 24px, hint-txt.preferred-width + 22px);
+        height: 27px;
+        border-radius: 6px;
+        background: Palette.surface;
+        border-width: 1px;
+        border-color: Palette.border-strong;
+
+        hint-txt := Text {
+            x: 11px;
+            y: 0px;
+            width: parent.width - 22px;
+            height: parent.height;
+            text: root.command-hint;
+            color: Palette.fg;
+            font-size: 12.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // =========================================================================
+    // ANCHORED "MORE" POPOVER (y: 46px, right: 10px, transparent backdrop)
+    // =========================================================================
+    if root.show-more-menu : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+
+        TouchArea {
+            clicked => { root.show-more-menu = false; }
+        }
+
+        Rectangle {
+            x: parent.width - self.width - 10px;
+            y: 46px;
+            width: 244px;
+            border-radius: 6px;
+            background: Palette.surface;
+            border-width: 1px;
+            border-color: Palette.border-strong;
+
+            TouchArea { /* absorb clicks inside popover */ }
+
+            VerticalLayout {
+                padding: 8px;
+                spacing: 4px;
+
+                ActionButton {
+                    label: "Refresh All Providers (F5)";
+                    icon: IconGlyph.Refresh;
+                    has-icon: true;
+                    primary: true;
+                    clicked => {
+                        root.show-more-menu = false;
+                        root.refresh-all();
+                    }
+                }
+
+                ActionButton {
+                    label: "Check for Updates / Release Notes";
+                    icon: IconGlyph.Update;
+                    has-icon: true;
+                    tone: root.update-available ? Tone.Success : Tone.Neutral;
+                    clicked => {
+                        root.show-more-menu = false;
+                        root.check-for-updates();
+                        root.show-update-modal = true;
+                    }
+                }
+
+                Rectangle { height: 1px; background: Palette.border; }
+
+                Text {
+                    text: "Theme Mode";
+                    color: Palette.muted;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    ActionButton {
+                        horizontal-stretch: 1;
+                        label: "System";
+                        tab: true;
+                        primary: Palette.mode == ThemeMode.System;
+                        clicked => { root.set-theme(ThemeMode.System); }
+                    }
+                    ActionButton {
+                        horizontal-stretch: 1;
+                        label: "Light";
+                        tab: true;
+                        primary: Palette.mode == ThemeMode.Light;
+                        clicked => { root.set-theme(ThemeMode.Light); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    ActionButton {
+                        horizontal-stretch: 1;
+                        label: "Dark";
+                        tab: true;
+                        primary: Palette.mode == ThemeMode.Dark;
+                        clicked => { root.set-theme(ThemeMode.Dark); }
+                    }
+                    ActionButton {
+                        horizontal-stretch: 1;
+                        label: "Dark Blue";
+                        tab: true;
+                        primary: Palette.mode == ThemeMode.DarkBlue;
+                        clicked => { root.set-theme(ThemeMode.DarkBlue); }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Palette.border; }
+
+                ActionButton {
+                    label: "Minimize to System Tray";
+                    clicked => {
+                        root.show-more-menu = false;
+                        root.minimize-to-tray();
+                    }
+                }
+
+                ActionButton {
+                    label: "Exit LLM Usage Board";
+                    tone: Tone.Danger;
+                    clicked => {
+                        root.show-more-menu = false;
+                        root.quit-app();
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // RELEASE NOTES & UPDATE MODAL (Single Corner × Rule, Esc, explicit ScrollView)
+    // =========================================================================
+    if root.show-update-modal : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #00000080;
+
+        TouchArea {
+            clicked => { root.show-update-modal = false; }
+        }
+
+        Rectangle {
+            width: min(parent.width - 36px, 650px);
+            height: min(parent.height - 36px, 460px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Palette.surface;
+            border-radius: 9px;
+            border-width: 1px;
+            border-color: Palette.border-strong;
+
+            TouchArea { /* absorb modal body clicks */ }
+
+            VerticalLayout {
+                padding: 15px;
+                spacing: 10px;
+
+                // Single Corner × Rule: 21px semibold title + exactly ONE 28x28px × button
+                HorizontalLayout {
+                    height: 30px;
+                    spacing: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "LLM Usage Board · Updates & Release Notes";
+                        color: Palette.fg;
+                        font-size: 21px;
+                        font-weight: 650;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    ModalCloseButton {
+                        clicked => { root.show-update-modal = false; }
+                    }
+                }
+
+                // Update banner pattern
+                Rectangle {
+                    border-radius: 6px;
+                    background: root.update-available ? Palette.success-bg : Palette.surface-readonly;
+                    border-width: 1px;
+                    border-color: root.update-available ? Palette.success : Palette.border;
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: root.update-available ?
+                                    ("Version " + root.latest-version + " is available (current: v" + root.current-version + ")") :
+                                    ("You are up to date (v" + root.current-version + ")");
+                                color: root.update-available ? Palette.success : Palette.fg;
+                                font-size: 13px;
+                                font-weight: 650;
+                            }
+
+                            Text {
+                                text: root.update-sha256;
+                                color: Palette.muted;
+                                font-size: 11.5px;
+                                font-family: "Cascadia Mono";
+                                overflow: elide;
+                            }
+                        }
+
+                        if root.update-available : ActionButton {
+                            label: root.update-downloading ? "Installing..." : "Download & Install Update";
+                            icon: IconGlyph.Update;
+                            has-icon: true;
+                            primary: true;
+                            enabled: !root.update-downloading;
+                            clicked => { root.install-update(); }
+                        }
+
+                        if !root.update-available : ActionButton {
+                            label: "Check Again";
+                            icon: IconGlyph.Refresh;
+                            has-icon: true;
+                            clicked => { root.check-for-updates(); }
+                        }
+                    }
+                }
+
+                // Explicit ScrollView dimensions so long release notes never clip
+                notes-scroll := ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    content-height: max(self.visible-height, notes-inner.preferred-height + 16px);
+
+                    notes-inner := VerticalLayout {
+                        width: notes-scroll.visible-width;
+                        padding: 8px;
+                        padding-right: 18px;
+                        spacing: 6px;
+
+                        Text {
+                            text: root.release-notes;
+                            color: Palette.fg;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
