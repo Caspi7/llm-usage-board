@@ -1,0 +1,327 @@
+import { ScrollView } from "std-widgets.slint";
+import {
+    Tone,
+    UsageBoardRow,
+    Palette,
+} from "tokens.slint";
+import {
+    IconGlyph,
+    FluentIcon,
+    Meter,
+    SemanticPill,
+    AppLogo,
+} from "components.slint";
+
+component TaskbarIconBtn inherits Rectangle {
+    in property <IconGlyph> glyph: IconGlyph.Refresh;
+    in property <color> ink: Palette.fg;
+    in property <bool> enabled: true;
+    in property <string> label: "";
+
+    callback clicked();
+
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    border-width: 1px;
+    background:
+        !root.enabled ? transparent :
+        ta.pressed ? Palette.surface-pressed :
+        (ta.has-hover ? Palette.surface-hover : transparent);
+    border-color:
+        !root.enabled ? transparent :
+        (ta.has-hover ? Palette.border : transparent);
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+
+    FluentIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        size: 12px;
+        glyph: root.glyph;
+        ink: root.enabled ? root.ink : Palette.disabled-fg;
+    }
+}
+
+component TaskbarProviderRow inherits Rectangle {
+    in property <UsageBoardRow> item;
+
+    height: 32px;
+    border-radius: 6px;
+    background: Palette.surface-alt;
+    border-width: 1px;
+    border-color: Palette.border;
+
+    private property <color> dot-color:
+        item.status-tone == Tone.Success ? Palette.success :
+        item.status-tone == Tone.Warning ? Palette.warning :
+        item.status-tone == Tone.Danger ? Palette.danger :
+        Palette.muted;
+
+    private property <bool> has-limits: item.primary-label != "Status";
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+
+        // Status dot + Provider name
+        Rectangle {
+            width: 6px;
+            height: parent.height;
+            Rectangle {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: root.dot-color;
+            }
+        }
+
+        Text {
+            width: 84px;
+            text: item.provider;
+            color: Palette.fg;
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.has-limits : HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: 8px;
+
+            // 5h / Primary mini-meter
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+
+                Text {
+                    text: item.primary-label;
+                    color: Palette.accent;
+                    font-size: 10.5px;
+                    font-weight: 650;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: parent.height;
+                    Meter {
+                        x: 0px;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.width;
+                        height: 5px;
+                        progress: item.primary-ratio;
+                        fill-color: item.status-tone == Tone.Danger ? Palette.danger :
+                                    item.status-tone == Tone.Warning ? Palette.warning : Palette.success;
+                    }
+                }
+
+                Text {
+                    text: Math.round(item.primary-ratio * 100) + "%";
+                    color: Palette.fg;
+                    font-family: "Consolas";
+                    font-size: 10.5px;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Weekly / Secondary mini-meter (when available)
+            if item.has-secondary : HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+
+                Text {
+                    text: item.secondary-label == "Weekly" ? "W" : item.secondary-label;
+                    color: Palette.imported;
+                    font-size: 10.5px;
+                    font-weight: 650;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: parent.height;
+                    Meter {
+                        x: 0px;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.width;
+                        height: 5px;
+                        progress: item.secondary-ratio;
+                        fill-color: Palette.imported;
+                    }
+                }
+
+                Text {
+                    text: Math.round(item.secondary-ratio * 100) + "%";
+                    color: Palette.fg;
+                    font-family: "Consolas";
+                    font-size: 10.5px;
+                    vertical-alignment: center;
+                }
+            }
+
+            if item.reset-text != "—" && item.reset-text != "Reset unknown" : Text {
+                text: item.reset-text;
+                color: Palette.muted;
+                font-family: "Consolas";
+                font-size: 10px;
+                vertical-alignment: center;
+            }
+        }
+
+        if !root.has-limits : HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: 6px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: item.primary-text;
+                color: Palette.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle {
+                width: det-pill.preferred-width;
+                height: parent.height;
+                det-pill := SemanticPill {
+                    x: 0px;
+                    y: (parent.height - self.height) / 2;
+                    text: item.status-text;
+                    tone: item.status-tone;
+                }
+            }
+        }
+    }
+}
+
+export component TaskbarMonitorWindow inherits Window {
+    title: "LLM Usage · Taskbar Monitor";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+
+    in-out property <[UsageBoardRow]> board-rows: [];
+    in-out property <bool> is-polling: false;
+    in-out property <string> status-text: "Ready";
+
+    width: 410px;
+    height: min(230px, max(78px, 38px + board-rows.length * 36px));
+
+    callback refresh-all();
+    callback open-dashboard();
+    callback close-monitor();
+
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.close-monitor();
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            width: parent.width;
+            height: parent.height;
+            border-radius: 10px;
+            background: Palette.bg;
+            border-width: 1px;
+            border-color: Palette.border-strong;
+
+            VerticalLayout {
+                padding: 6px;
+                spacing: 4px;
+
+                // Compact header bar (26px)
+                HorizontalLayout {
+                    height: 26px;
+                    padding-left: 4px;
+                    padding-right: 2px;
+                    spacing: 6px;
+
+                    Rectangle {
+                        width: 16px;
+                        height: parent.height;
+                        AppLogo {
+                            x: 0px;
+                            y: (parent.height - self.height) / 2;
+                            size: 16px;
+                        }
+                    }
+
+                    Text {
+                        text: "LLM Usage · 5h / Weekly";
+                        color: Palette.fg;
+                        font-size: 11.5px;
+                        font-weight: 650;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        background: transparent;
+                    }
+
+                    TaskbarIconBtn {
+                        glyph: IconGlyph.Refresh;
+                        label: "Refresh";
+                        enabled: !root.is-polling;
+                        clicked => { root.refresh-all(); }
+                    }
+
+                    TaskbarIconBtn {
+                        glyph: IconGlyph.Providers;
+                        label: "Open Dashboard";
+                        clicked => { root.open-dashboard(); }
+                    }
+
+                    TaskbarIconBtn {
+                        glyph: IconGlyph.Close;
+                        label: "Close";
+                        clicked => { root.close-monitor(); }
+                    }
+                }
+
+                // Compact provider rows
+                if root.board-rows.length == 0 : Rectangle {
+                    height: 32px;
+                    border-radius: 6px;
+                    background: Palette.surface-alt;
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    Text {
+                        text: root.status-text;
+                        color: Palette.muted;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.board-rows.length > 0 : ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 4px;
+                        for row in root.board-rows : TaskbarProviderRow {
+                            item: row;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

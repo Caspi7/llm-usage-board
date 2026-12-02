@@ -106,7 +106,7 @@ impl UsageProvider for LocalAntigravityProvider {
         Box::pin(async {
             let (mut snapshot, found) = detect(self.id(), self.path.as_slice()).await;
             if found.is_some() {
-                snapshot.message = Some("Antigravity detected".into());
+                snapshot.message = Some("Local install detected — no quota API".into());
             }
             snapshot
         })

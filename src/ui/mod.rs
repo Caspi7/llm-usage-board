@@ -382,7 +382,9 @@ pub fn detect_system_dark_mode() -> bool {
 /// User-triggered actions originating from the Windows notification area icon or context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
+    ToggleTaskbarMonitor,
     ShowWindow,
+    OpenDashboard,
     RefreshAll,
     OpenProviders,
     Exit,
@@ -391,7 +393,9 @@ pub enum TrayCommand {
 /// System tray controller owning the `tray-icon` handle and context menu item IDs.
 pub struct TrayController {
     tray_icon: TrayIcon,
+    monitor_id: MenuId,
     show_id: MenuId,
+    dashboard_id: MenuId,
     refresh_id: MenuId,
     providers_id: MenuId,
     exit_id: MenuId,
@@ -400,22 +404,30 @@ pub struct TrayController {
 impl TrayController {
     /// Creates the Windows system tray icon and its menu.
     pub fn new(tooltip: &str) -> Result<Self, UiError> {
-        let show_item = MenuItem::new("Show LLM Usage Board", true, None);
+        let monitor_item = MenuItem::new("Taskbar Monitor (5h / Weekly)", true, None);
+        let show_item = MenuItem::new("Desktop Widget", true, None);
+        let dashboard_item = MenuItem::new("Open Dashboard", true, None);
         let refresh_item = MenuItem::new("Refresh Now", true, None);
         let providers_item = MenuItem::new("Configure Providers", true, None);
         let exit_item = MenuItem::new("Exit", true, None);
 
+        let monitor_id = monitor_item.id().clone();
         let show_id = show_item.id().clone();
+        let dashboard_id = dashboard_item.id().clone();
         let refresh_id = refresh_item.id().clone();
         let providers_id = providers_item.id().clone();
         let exit_id = exit_item.id().clone();
 
-        let separator = PredefinedMenuItem::separator();
+        let sep1 = PredefinedMenuItem::separator();
+        let sep2 = PredefinedMenuItem::separator();
         let menu = Menu::with_items(&[
+            &monitor_item,
             &show_item,
+            &dashboard_item,
+            &sep1,
             &refresh_item,
             &providers_item,
-            &separator,
+            &sep2,
             &exit_item,
         ])
         .map_err(|err| UiError::TrayError(err.to_string()))?;
@@ -431,7 +443,9 @@ impl TrayController {
 
         Ok(Self {
             tray_icon,
+            monitor_id,
             show_id,
+            dashboard_id,
             refresh_id,
             providers_id,
             exit_id,
@@ -454,20 +468,26 @@ impl TrayController {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
+                } => {
+                    commands.push(TrayCommand::ToggleTaskbarMonitor);
                 }
-                | TrayIconEvent::DoubleClick {
+                TrayIconEvent::DoubleClick {
                     button: MouseButton::Left,
                     ..
                 } => {
-                    commands.push(TrayCommand::ShowWindow);
+                    commands.push(TrayCommand::OpenDashboard);
                 }
                 _ => {}
             }
         }
 
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.show_id {
+            if event.id == self.monitor_id {
+                commands.push(TrayCommand::ToggleTaskbarMonitor);
+            } else if event.id == self.show_id {
                 commands.push(TrayCommand::ShowWindow);
+            } else if event.id == self.dashboard_id {
+                commands.push(TrayCommand::OpenDashboard);
             } else if event.id == self.refresh_id {
                 commands.push(TrayCommand::RefreshAll);
             } else if event.id == self.providers_id {
@@ -478,6 +498,36 @@ impl TrayController {
         }
 
         commands
+    }
+}
+
+/// Formats a concise Windows system-tray tooltip summarizing 5h / Weekly usage across active providers.
+pub fn format_tray_tooltip(rows: &[UiBoardRow]) -> String {
+    if rows.is_empty() {
+        return "LLM Usage Board — No active providers".into();
+    }
+    let parts: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            if row.primary_label != "Status" {
+                let p_pct = (row.primary_ratio * 100.0).round();
+                if row.has_secondary {
+                    let s_pct = (row.secondary_ratio * 100.0).round();
+                    format!("{}: {} {:.0}% · W {:.0}%", row.provider, row.primary_label, p_pct, s_pct)
+                } else {
+                    format!("{}: {} {:.0}%", row.provider, row.primary_label, p_pct)
+                }
+            } else {
+                format!("{}: {}", row.provider, row.status_text)
+            }
+        })
+        .collect();
+    let full = format!("LLM Usage — {}", parts.join(" | "));
+    if full.chars().count() <= 120 {
+        full
+    } else {
+        let truncated: String = full.chars().take(117).collect();
+        format!("{truncated}...")
     }
 }
 
@@ -711,11 +761,19 @@ impl UiBoardRow {
                 } else {
                     0.0
                 };
-                let reset_secs = limit
-                    .reset_at
+                let effective_reset = limit.reset_at.or_else(|| {
+                    snapshot
+                        .limits
+                        .iter()
+                        .filter_map(|l| l.reset_at)
+                        .filter(|dt| *dt > now)
+                        .min()
+                        .or_else(|| snapshot.limits.iter().filter_map(|l| l.reset_at).min())
+                });
+                let reset_secs = effective_reset
                     .map(|dt| (dt - now).num_seconds())
                     .unwrap_or(i64::MAX);
-                let reset = format_reset_countdown(limit.reset_at, now);
+                let reset = format_reset_countdown(effective_reset, now);
                 (
                     used,
                     cap,
@@ -755,12 +813,14 @@ impl UiBoardRow {
 
         let burn_val = burn_per_hour.unwrap_or(0.0);
         let burn_rate_text = match burn_per_hour {
-            Some(rate) if rate > 0.0 => format!("{rate:.1}/h"),
-            _ => "0.0/h".into(),
+            Some(rate) => format!("{rate:.1}/h"),
+            None => "—".into(),
         };
 
+        let has_live_metrics = !snapshot.limits.is_empty() || snapshot.models_returned.is_some();
         let (status_rank, status_text, status_tone) = match snapshot.status {
-            UsageStatus::Online => (0, "Online".into(), UiTone::Success),
+            UsageStatus::Online if has_live_metrics => (0, "Online".into(), UiTone::Success),
+            UsageStatus::Online => (0, "Detected".into(), UiTone::Neutral),
             UsageStatus::NearLimit => (1, "Near Limit".into(), UiTone::Warning),
             UsageStatus::RateLimited => (2, "Rate Limited".into(), UiTone::Danger),
             UsageStatus::Error => (3, "Error".into(), UiTone::Danger),
@@ -1244,5 +1304,59 @@ mod tests {
     fn app_icon_rgba_has_exact_dimensions() {
         let rgba = generate_app_icon_rgba(32);
         assert_eq!(rgba.len(), 32 * 32 * 4);
+    }
+
+    #[test]
+    fn detection_only_snapshot_shows_detected_and_unknown_burn() {
+        let mut snap = UsageSnapshot::new(ProviderId::AntigravityLocal, UsageStatus::Online);
+        snap.message = Some("Local install detected — no quota API".into());
+        let row = UiBoardRow::from_snapshot(&snap, None, vec![], Utc::now()).unwrap();
+        assert_eq!(row.status_text, "Detected");
+        assert_eq!(row.status_tone, UiTone::Neutral);
+        assert_eq!(row.burn_rate_text, "—");
+        assert_eq!(row.reset_text, "—");
+    }
+
+    #[test]
+    fn reset_text_falls_back_to_secondary_limit_when_primary_has_no_reset() {
+        let now = Utc::now();
+        let mut snap = UsageSnapshot::new(ProviderId::CodexLocal, UsageStatus::Online);
+        let mut primary = crate::core::RateLimitInfo::new("5h Limit", "%");
+        primary.limit = Some(100.0);
+        primary.remaining = Some(100.0);
+        let mut secondary = crate::core::RateLimitInfo::new("Weekly Limit", "%");
+        secondary.limit = Some(100.0);
+        secondary.remaining = Some(49.0);
+        secondary.reset_at = Some(now + chrono::TimeDelta::minutes(136));
+        snap.limits = vec![primary, secondary];
+
+        let row = UiBoardRow::from_snapshot(&snap, Some(0.0), vec![], now).unwrap();
+        assert_eq!(row.burn_rate_text, "0.0/h");
+        assert_ne!(row.reset_text, "—");
+    }
+
+    #[test]
+    fn tray_tooltip_summarizes_5h_and_weekly_and_stays_bounded() {
+        let now = Utc::now();
+        let mut codex = UsageSnapshot::new(ProviderId::CodexLocal, UsageStatus::Online);
+        let mut p = crate::core::RateLimitInfo::new("5h Limit", "%");
+        p.limit = Some(100.0);
+        p.remaining = Some(100.0);
+        let mut s = crate::core::RateLimitInfo::new("Weekly Limit", "%");
+        s.limit = Some(100.0);
+        s.remaining = Some(49.0);
+        codex.limits = vec![p, s];
+
+        let mut ag = UsageSnapshot::new(ProviderId::AntigravityLocal, UsageStatus::Online);
+        ag.message = Some("Local install detected — no quota API".into());
+
+        let rows = vec![
+            UiBoardRow::from_snapshot(&codex, None, vec![], now).unwrap(),
+            UiBoardRow::from_snapshot(&ag, None, vec![], now).unwrap(),
+        ];
+        let tip = format_tray_tooltip(&rows);
+        assert!(tip.contains("Codex: 5h 100% · W 49%"));
+        assert!(tip.contains("Antigravity: Detected"));
+        assert!(tip.chars().count() <= 120);
     }
 }

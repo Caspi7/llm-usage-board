@@ -5,19 +5,22 @@ use std::collections::HashMap;
 
 use crate::storage::{WindowPosition, WindowSize};
 
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetSystemMetrics,
-    GetWindowRect, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, IsIconic, IsWindowVisible,
-    PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    CallWindowProcW, DefWindowProcW, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE,
+    GWLP_HWNDPARENT, GWLP_WNDPROC, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, IsIconic, IsWindowVisible, PostMessageW, SC_MINIMIZE,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SPI_GETWORKAREA, STYLESTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowPos, ShowWindow, SystemParametersInfoW,
     WINDOWPOS, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_STYLECHANGING,
-    WM_WINDOWPOSCHANGING, WNDPROC, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
+    WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_MINIMIZEBOX,
 };
 #[cfg(target_pointer_width = "64")]
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW};
@@ -37,6 +40,28 @@ pub fn take_last_widget_bounds() -> Option<(WindowPosition, WindowSize)> {
     LAST_WIDGET_BOUNDS.with(|slot| slot.borrow_mut().take())
 }
 
+/// Finds the Windows Desktop host (`WorkerW` or `Progman` containing `SHELLDLL_DefView`)
+/// so the widget can be owned by the desktop and survive Show Desktop (`Win+D`).
+fn find_desktop_owner() -> Option<HWND> {
+    unsafe {
+        let progman = FindWindowW(w!("Progman"), None).ok()?;
+        if FindWindowExW(progman, HWND::default(), w!("SHELLDLL_DefView"), None).is_ok() {
+            return Some(progman);
+        }
+        let mut worker = HWND::default();
+        while let Ok(next) = FindWindowExW(HWND::default(), worker, w!("WorkerW"), None) {
+            if next.0.is_null() {
+                break;
+            }
+            if FindWindowExW(next, HWND::default(), w!("SHELLDLL_DefView"), None).is_ok() {
+                return Some(next);
+            }
+            worker = next;
+        }
+        Some(progman)
+    }
+}
+
 /// Pins a top-level widget to the desktop, excludes it from Alt+Tab/Taskbar, and installs native drag/resize.
 pub fn pin_to_desktop_bottom(hwnd_raw: isize) {
     let hwnd = HWND(hwnd_raw as *mut _);
@@ -47,6 +72,10 @@ pub fn pin_to_desktop_bottom(hwnd_raw: isize) {
         }
         if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CHILD.0 != 0 {
             return;
+        }
+
+        if let Some(desktop) = find_desktop_owner() {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, desktop.0 as isize);
         }
 
         if !ORIGINAL_PROCS.with(|procs| procs.borrow().contains_key(&hwnd_raw)) {
@@ -102,6 +131,10 @@ unsafe extern "system" fn widget_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     let hwnd_raw = hwnd.0 as isize;
+
+    if message == WM_SYSCOMMAND && (wparam.0 & 0xFFF0) == SC_MINIMIZE as usize {
+        return LRESULT(0);
+    }
 
     if message == WM_STYLECHANGING && wparam.0 == GWL_EXSTYLE.0 as usize && lparam.0 != 0 {
         // Prevent winit/Windows from re-adding WS_EX_APPWINDOW.
@@ -256,6 +289,53 @@ pub fn begin_native_drag(hwnd_raw: isize) {
     unsafe {
         let _ = ReleaseCapture();
         let _ = PostMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+    }
+}
+
+/// Returns the bottom-right taskbar-anchored `(x, y)` for a compact flyout window.
+pub fn taskbar_flyout_position(width: i32, height: i32) -> (i32, i32) {
+    const MARGIN: i32 = 8;
+    let mut work_area = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+    unsafe {
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut work_area as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_err()
+        {
+            work_area.right = GetSystemMetrics(SM_CXSCREEN);
+            work_area.bottom = GetSystemMetrics(SM_CYSCREEN);
+        }
+    }
+    let x = work_area.right.saturating_sub(MARGIN).saturating_sub(width.max(0));
+    let y = work_area.bottom.saturating_sub(MARGIN).saturating_sub(height.max(0));
+    (x.max(work_area.left), y.max(work_area.top))
+}
+
+/// Configures a taskbar monitor flyout as an always-on-top tool window above the taskbar/tray.
+pub fn position_taskbar_flyout(hwnd_raw: isize, width: i32, height: i32) {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        if GetWindowThreadProcessId(hwnd, None) != GetCurrentThreadId() {
+            return;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let tool_style = (ex_style | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
+        if ex_style != tool_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, tool_style as _);
+        }
+        let (x, y) = taskbar_flyout_position(width, height);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
     }
 }
 

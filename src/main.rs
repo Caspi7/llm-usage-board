@@ -24,7 +24,7 @@ use storage::{AppSettings, Storage, WindowPosition, WindowSize};
 use ui::{
     CLOUD_PROVIDERS_ORDERED, LOCAL_PROVIDERS_ORDERED, TrayCommand, TrayController, UiBoardRow,
     UiCloudKeyConfig, UiHistorySeries, UiLocalCliConfig, UiSidebarProvider, UiSortColumn,
-    UiThemeMode, UiTone,
+    UiThemeMode, UiTone, format_tray_tooltip,
 };
 use updater::{DownloadProgress, GitHubUpdater, Release};
 
@@ -308,7 +308,12 @@ impl UiModels {
         }
     }
 
-    fn bind(&self, app: &MainWindow, widget: &DesktopWidgetWindow) {
+    fn bind(
+        &self,
+        app: &MainWindow,
+        widget: &DesktopWidgetWindow,
+        taskbar_monitor: &TaskbarMonitorWindow,
+    ) {
         app.set_local_sidebar_items(ModelRc::from(self.local_sidebar.clone()));
         app.set_cloud_sidebar_items(ModelRc::from(self.cloud_sidebar.clone()));
         app.set_local_providers(ModelRc::from(self.local_providers.clone()));
@@ -316,12 +321,15 @@ impl UiModels {
         app.set_board_rows(ModelRc::from(self.board_rows.clone()));
         app.set_history_series(ModelRc::from(self.history_series.clone()));
         widget.set_board_rows(ModelRc::from(self.board_rows.clone()));
+        taskbar_monitor.set_board_rows(ModelRc::from(self.board_rows.clone()));
     }
 }
 
 struct AppState {
     app: Weak<MainWindow>,
     widget: Weak<DesktopWidgetWindow>,
+    taskbar_monitor: Weak<TaskbarMonitorWindow>,
+    taskbar_monitor_visible: bool,
     main_hwnd: Option<isize>,
     widget_hwnd: Option<isize>,
     window_bounds_dirty: bool,
@@ -399,17 +407,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let widget = DesktopWidgetWindow::new()?;
+    let taskbar_monitor = TaskbarMonitorWindow::new()?;
     let app = MainWindow::new()?;
     let tray = TrayController::new("LLM Usage Board").ok();
     let tray_available = tray.is_some();
 
     let models = UiModels::new();
-    models.bind(&app, &widget);
+    models.bind(&app, &widget, &taskbar_monitor);
 
     let slint_theme = to_slint_theme(theme_mode);
     let widget_palette = Palette::get(&widget);
     widget_palette.set_system_dark(system_dark);
     widget_palette.set_mode(slint_theme);
+
+    let monitor_palette = Palette::get(&taskbar_monitor);
+    monitor_palette.set_system_dark(system_dark);
+    monitor_palette.set_mode(slint_theme);
 
     let app_palette = Palette::get(&app);
     app_palette.set_system_dark(system_dark);
@@ -420,6 +433,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_auto_check_updates(settings.auto_update);
     app.set_history_window_days(1);
     widget.set_status_text(app.get_status_text());
+    taskbar_monitor.set_status_text(app.get_status_text());
 
     if let Some(size) = window_size {
         widget.window().set_size(PhysicalSize::new(size.width as u32, size.height as u32));
@@ -435,6 +449,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Rc::new(RefCell::new(AppState {
         app: app.as_weak(),
         widget: widget.as_weak(),
+        taskbar_monitor: taskbar_monitor.as_weak(),
+        taskbar_monitor_visible: false,
         main_hwnd: None,
         widget_hwnd: None,
         window_bounds_dirty: false,
@@ -494,6 +510,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     wire_callbacks(&app, &state);
     wire_widget_callbacks(&widget, &state, tray_available);
+    wire_taskbar_monitor_callbacks(&taskbar_monitor, &state);
 
     widget.show()?;
     pin_and_position_widget(&state);
@@ -887,6 +904,79 @@ fn wire_callbacks(app: &MainWindow, state: &Rc<RefCell<AppState>>) {
 
     app.window()
         .on_close_requested(|| CloseRequestResponse::HideWindow);
+}
+
+fn wire_taskbar_monitor_callbacks(monitor: &TaskbarMonitorWindow, state: &Rc<RefCell<AppState>>) {
+    monitor.on_refresh_all({
+        let state = Rc::clone(state);
+        move || {
+            start_poll_cycle(&mut state.borrow_mut());
+        }
+    });
+
+    monitor.on_open_dashboard({
+        let state = Rc::clone(state);
+        move || {
+            hide_taskbar_monitor(&state);
+            show_main_window(&state, None);
+        }
+    });
+
+    monitor.on_close_monitor({
+        let state = Rc::clone(state);
+        move || {
+            hide_taskbar_monitor(&state);
+        }
+    });
+
+    monitor.window().on_close_requested({
+        let state = Rc::clone(state);
+        move || {
+            hide_taskbar_monitor(&state);
+            CloseRequestResponse::HideWindow
+        }
+    });
+}
+
+fn hide_taskbar_monitor(state_rc: &Rc<RefCell<AppState>>) {
+    let monitor_weak = {
+        let mut st = state_rc.borrow_mut();
+        st.taskbar_monitor_visible = false;
+        st.taskbar_monitor.clone()
+    };
+    if let Some(monitor) = monitor_weak.upgrade() {
+        let _ = monitor.hide();
+    }
+}
+
+fn toggle_taskbar_monitor(state_rc: &Rc<RefCell<AppState>>) {
+    let (currently_visible, monitor_weak, mode, sys_dark) = {
+        let st = state_rc.borrow();
+        (
+            st.taskbar_monitor_visible,
+            st.taskbar_monitor.clone(),
+            st.theme_mode,
+            st.system_dark,
+        )
+    };
+    if currently_visible {
+        hide_taskbar_monitor(state_rc);
+        return;
+    }
+    if let Some(monitor) = monitor_weak.upgrade() {
+        let palette = Palette::get(&monitor);
+        palette.set_system_dark(sys_dark);
+        palette.set_mode(to_slint_theme(mode));
+        let _ = monitor.show();
+        state_rc.borrow_mut().taskbar_monitor_visible = true;
+        #[cfg(windows)]
+        {
+            let size = monitor.window().size();
+            if let Ok(hwnd) = ui::extract_win32_hwnd(&monitor.window().window_handle()) {
+                ui::desktop::position_taskbar_flyout(hwnd, size.width as i32, size.height as i32);
+            }
+        }
+    }
 }
 
 fn wire_widget_callbacks(
@@ -2024,9 +2114,14 @@ fn sync_providers_and_sidebar(state: &mut AppState) {
             cfg.detected_detail = "Auto-detection paused".into();
             (false, "Disabled".into(), UiTone::Neutral)
         } else if let Some(snap) = state.snapshots.get(&id) {
-            let (conn, text, tone) = snapshot_badge(snap.status, "Not Found");
-            cfg.detected = conn;
-            cfg.status_text = if snap.status == UsageStatus::Online {
+            let has_live_metrics = !snap.limits.is_empty() || snap.models_returned.is_some();
+            let (conn, text, tone) = if snap.status == UsageStatus::Online && !has_live_metrics {
+                (false, "Detected".into(), UiTone::Neutral)
+            } else {
+                snapshot_badge(snap.status, "Not Found")
+            };
+            cfg.detected = conn || snap.status == UsageStatus::Online;
+            cfg.status_text = if snap.status == UsageStatus::Online && has_live_metrics {
                 "Detected".into()
             } else {
                 text.clone()
@@ -2211,6 +2306,10 @@ fn sync_board_rows(state: &mut AppState) {
     let slint_rows: Vec<UsageBoardRow> = rows.iter().map(to_slint_board_row).collect();
     sync_vec_model(&state.models.board_rows, slint_rows);
 
+    if let Some(tray) = &state.tray {
+        let _ = tray.set_tooltip(&format_tray_tooltip(&rows));
+    }
+
     if let Some(win) = state.app.upgrade() {
         win.set_selected_row_index(selected_idx);
     }
@@ -2356,7 +2455,10 @@ fn set_status_text_all(state: &AppState, text: &str) {
         win.set_status_text(shared.clone());
     }
     if let Some(widget) = state.widget.upgrade() {
-        widget.set_status_text(shared);
+        widget.set_status_text(shared.clone());
+    }
+    if let Some(monitor) = state.taskbar_monitor.upgrade() {
+        monitor.set_status_text(shared);
     }
 }
 
@@ -2366,6 +2468,9 @@ fn set_is_polling_all(state: &AppState, polling: bool) {
     }
     if let Some(widget) = state.widget.upgrade() {
         widget.set_is_polling(polling);
+    }
+    if let Some(monitor) = state.taskbar_monitor.upgrade() {
+        monitor.set_is_polling(polling);
     }
 }
 
@@ -2387,6 +2492,11 @@ fn apply_palette_to_all(state: &AppState, mode: UiThemeMode, system_dark: bool) 
     }
     if let Some(widget) = state.widget.upgrade() {
         let palette = Palette::get(&widget);
+        palette.set_system_dark(system_dark);
+        palette.set_mode(slint_mode);
+    }
+    if let Some(monitor) = state.taskbar_monitor.upgrade() {
+        let palette = Palette::get(&monitor);
         palette.set_system_dark(system_dark);
         palette.set_mode(slint_mode);
     }
@@ -2607,7 +2717,13 @@ fn drain_tray_events() {
 
     for cmd in commands {
         match cmd {
+            TrayCommand::ToggleTaskbarMonitor => {
+                with_app_state(toggle_taskbar_monitor);
+            }
             TrayCommand::ShowWindow => restore_widget_from_tray(),
+            TrayCommand::OpenDashboard => {
+                with_app_state(|state_rc| show_main_window(state_rc, None));
+            }
             TrayCommand::OpenProviders => {
                 with_app_state(|state_rc| show_main_window(state_rc, Some(ActiveTab::Providers)));
             }
@@ -2679,19 +2795,22 @@ fn minimize_window_to_tray(state: &mut AppState) {
 }
 
 fn request_quit(state_rc: &Rc<RefCell<AppState>>) {
-    let (app_weak, widget_weak) = {
+    let (app_weak, widget_weak, monitor_weak) = {
         let mut st = state_rc.borrow_mut();
         st.drag_save_timer.stop();
         cancel_active_pollers(&mut st);
         flush_widget_bounds(&mut st);
         st.tray = None;
-        (st.app.clone(), st.widget.clone())
+        (st.app.clone(), st.widget.clone(), st.taskbar_monitor.clone())
     };
     if let Some(win) = app_weak.upgrade() {
         let _ = win.hide();
     }
     if let Some(widget) = widget_weak.upgrade() {
         let _ = widget.hide();
+    }
+    if let Some(monitor) = monitor_weak.upgrade() {
+        let _ = monitor.hide();
     }
     let _ = slint::quit_event_loop();
 }

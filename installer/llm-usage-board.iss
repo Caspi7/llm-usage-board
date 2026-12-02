@@ -1,8 +1,8 @@
 ; Inno Setup script for Live LLM Usage Desktop Board
-; Synchronized version with Cargo.toml (1.3.0)
+; Synchronized version with Cargo.toml (1.4.0)
 
 #define MyAppName "LLM Usage Board"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.4.0"
 #define MyAppPublisher "Caspar"
 #define MyAppURL "https://github.com/Caspi7/llm-usage-board"
 #define MyAppExeName "llm-usage-board.exe"
@@ -29,7 +29,8 @@ WizardStyle=modern
 LicenseFile=..\LICENSE
 SetupIconFile=..\assets\LlmUsageBoard.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
-CloseApplications=yes
+CloseApplications=force
+CloseApplicationsFilter=*.exe
 RestartApplications=no
 
 [Languages]
@@ -51,6 +52,15 @@ Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: st
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  Exec('taskkill.exe', '/F /IM {#MyAppExeName} /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
+end;
+
 function ParseSemVer(const S: String; var Maj, Min, Pat: Integer): Boolean;
 var
   Clean, Part: String;

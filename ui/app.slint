@@ -45,9 +45,10 @@ export {
 }
 
 export { DesktopWidgetWindow } from "widget.slint";
+export { TaskbarMonitorWindow } from "taskbar_monitor.slint";
 
 export component MainWindow inherits Window {
-    title: "LLM Usage Board v1.2.8";
+    title: "LLM Usage Board v1.4.0";
     preferred-width: 1360px;
     preferred-height: 800px;
     min-width: 1130px;
@@ -463,7 +464,7 @@ export component MainWindow inherits Window {
                         background: transparent;
                     }
 
-                    // Green Update indicator button (visible only when update-available)
+                    // Green Update indicator button (shown only when update-available, per Fluent Desktop UI)
                     if root.update-available : CommandTabButton {
                         label: "Update v" + root.latest-version;
                         icon: IconGlyph.Update;
@@ -1889,6 +1890,7 @@ export component MainWindow inherits Window {
             x: parent.width - self.width - 10px;
             y: 46px;
             width: 244px;
+            height: menu-col.preferred-height;
             border-radius: 6px;
             background: Palette.surface;
             border-width: 1px;
@@ -1896,7 +1898,7 @@ export component MainWindow inherits Window {
 
             TouchArea { /* absorb clicks inside popover */ }
 
-            VerticalLayout {
+            menu-col := VerticalLayout {
                 padding: 8px;
                 spacing: 4px;
 
@@ -1913,13 +1915,23 @@ export component MainWindow inherits Window {
                 }
 
                 ActionButton {
-                    label: "Release Notes";
-                    icon: IconGlyph.Notes;
+                    label: root.update-available ? ("Update v" + root.latest-version) : "Check for Updates";
+                    icon: IconGlyph.Update;
                     has-icon: true;
                     tone: root.update-available ? Tone.Success : Tone.Neutral;
                     clicked => {
                         root.show-more-menu = false;
                         root.check-for-updates();
+                        root.show-update-modal = true;
+                    }
+                }
+
+                ActionButton {
+                    label: "Release Notes";
+                    icon: IconGlyph.Notes;
+                    has-icon: true;
+                    clicked => {
+                        root.show-more-menu = false;
                         root.show-update-modal = true;
                     }
                 }
