@@ -1,14 +1,11 @@
 import { ScrollView } from "std-widgets.slint";
 import {
-    Tone,
     UsageBoardRow,
     Palette,
 } from "tokens.slint";
 import {
     IconGlyph,
     FluentIcon,
-    Meter,
-    SemanticPill,
     AppLogo,
 } from "components.slint";
 
@@ -51,158 +48,126 @@ component TaskbarIconBtn inherits Rectangle {
     }
 }
 
-component TaskbarProviderRow inherits Rectangle {
+component VerticalGauge inherits Rectangle {
+    in property <float> progress: 0.0;
+    in property <color> fill-color: #16a34a;
+    in property <bool> active: true;
+
+    width: 24px;
+    height: 58px;
+    border-radius: 8px;
+    border-width: 1.5px;
+    border-color: root.active ? Palette.border-strong : Palette.border;
+    background: Palette.track-bg;
+    clip: true;
+
+    private property <float> clamped: root.active ? max(0.0, min(1.0, root.progress)) : 0.0;
+
+    Rectangle {
+        x: 0px;
+        y: parent.height * (1.0 - root.clamped);
+        width: parent.width;
+        height: parent.height * root.clamped;
+        background: root.fill-color;
+    }
+}
+
+component TaskbarProviderCapsule inherits Rectangle {
     in property <UsageBoardRow> item;
+    in property <int> index: 0;
 
-    height: 32px;
-    border-radius: 6px;
+    width: 96px;
+    height: 112px;
+    border-radius: 14px;
     background: Palette.surface-alt;
-    border-width: 1px;
-    border-color: Palette.border;
-
-    private property <color> dot-color:
-        item.status-tone == Tone.Success ? Palette.success :
-        item.status-tone == Tone.Warning ? Palette.warning :
-        item.status-tone == Tone.Danger ? Palette.danger :
-        Palette.muted;
+    border-width: 1.5px;
+    border-color: Palette.drive;
 
     private property <bool> has-limits: item.primary-label != "Status";
+    private property <bool> alt-palette: mod(root.index, 2) == 1;
+    private property <color> primary-bar-color: root.alt-palette ? #0284c7 : #16a34a;
+    private property <color> secondary-bar-color: root.alt-palette ? #38bdf8 : #84cc16;
 
-    HorizontalLayout {
+    VerticalLayout {
+        padding-top: 6px;
+        padding-bottom: 6px;
         padding-left: 8px;
         padding-right: 8px;
-        spacing: 8px;
+        spacing: 3px;
 
-        // Status dot + Provider name
-        Rectangle {
-            width: 6px;
-            height: parent.height;
-            Rectangle {
-                x: 0px;
-                y: (parent.height - self.height) / 2;
-                width: 6px;
-                height: 6px;
-                border-radius: 3px;
-                background: root.dot-color;
-            }
-        }
-
+        // Provider name
         Text {
-            width: 84px;
             text: item.provider;
             color: Palette.fg;
-            font-size: 11.5px;
-            font-weight: 600;
-            vertical-alignment: center;
+            font-size: 10.5px;
+            font-weight: 650;
+            horizontal-alignment: center;
             overflow: elide;
         }
 
-        if root.has-limits : HorizontalLayout {
-            horizontal-stretch: 1;
+        // Labels row: 5hr | Wk
+        HorizontalLayout {
             spacing: 8px;
+            alignment: center;
 
-            // 5h / Primary mini-meter
-            HorizontalLayout {
-                horizontal-stretch: 1;
-                spacing: 4px;
-
-                Text {
-                    text: item.primary-label;
-                    color: Palette.accent;
-                    font-size: 10.5px;
-                    font-weight: 650;
-                    vertical-alignment: center;
-                }
-
-                Rectangle {
-                    horizontal-stretch: 1;
-                    height: parent.height;
-                    Meter {
-                        x: 0px;
-                        y: (parent.height - self.height) / 2;
-                        width: parent.width;
-                        height: 5px;
-                        progress: item.primary-ratio;
-                        fill-color: item.status-tone == Tone.Danger ? Palette.danger :
-                                    item.status-tone == Tone.Warning ? Palette.warning : Palette.success;
-                    }
-                }
-
-                Text {
-                    text: Math.round(item.primary-ratio * 100) + "%";
-                    color: Palette.fg;
-                    font-family: "Consolas";
-                    font-size: 10.5px;
-                    vertical-alignment: center;
-                }
+            Text {
+                width: 26px;
+                text: item.primary-label == "5h" ? "5hr" : (root.has-limits ? item.primary-label : "5hr");
+                color: root.has-limits ? root.primary-bar-color : Palette.muted;
+                font-size: 10.5px;
+                font-weight: 700;
+                horizontal-alignment: center;
             }
 
-            // Weekly / Secondary mini-meter (when available)
-            if item.has-secondary : HorizontalLayout {
-                horizontal-stretch: 1;
-                spacing: 4px;
-
-                Text {
-                    text: item.secondary-label == "Weekly" ? "W" : item.secondary-label;
-                    color: Palette.imported;
-                    font-size: 10.5px;
-                    font-weight: 650;
-                    vertical-alignment: center;
-                }
-
-                Rectangle {
-                    horizontal-stretch: 1;
-                    height: parent.height;
-                    Meter {
-                        x: 0px;
-                        y: (parent.height - self.height) / 2;
-                        width: parent.width;
-                        height: 5px;
-                        progress: item.secondary-ratio;
-                        fill-color: Palette.imported;
-                    }
-                }
-
-                Text {
-                    text: Math.round(item.secondary-ratio * 100) + "%";
-                    color: Palette.fg;
-                    font-family: "Consolas";
-                    font-size: 10.5px;
-                    vertical-alignment: center;
-                }
-            }
-
-            if item.reset-text != "—" && item.reset-text != "Reset unknown" : Text {
-                text: item.reset-text;
-                color: Palette.muted;
-                font-family: "Consolas";
-                font-size: 10px;
-                vertical-alignment: center;
+            Text {
+                width: 26px;
+                text: "Wk";
+                color: (root.has-limits && item.has-secondary) ? root.secondary-bar-color : Palette.muted;
+                font-size: 10.5px;
+                font-weight: 700;
+                horizontal-alignment: center;
             }
         }
 
-        if !root.has-limits : HorizontalLayout {
-            horizontal-stretch: 1;
-            spacing: 6px;
+        // Two vertical pill gauges side-by-side
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: center;
 
-            Text {
-                horizontal-stretch: 1;
-                text: item.primary-text;
-                color: Palette.muted;
-                font-size: 11px;
-                vertical-alignment: center;
-                overflow: elide;
+            VerticalGauge {
+                progress: item.primary-ratio;
+                fill-color: root.primary-bar-color;
+                active: root.has-limits;
             }
 
-            Rectangle {
-                width: det-pill.preferred-width;
-                height: parent.height;
-                det-pill := SemanticPill {
-                    x: 0px;
-                    y: (parent.height - self.height) / 2;
-                    text: item.status-text;
-                    tone: item.status-tone;
-                }
+            VerticalGauge {
+                progress: item.secondary-ratio;
+                fill-color: root.secondary-bar-color;
+                active: root.has-limits && item.has-secondary;
+            }
+        }
+
+        // Percentages row
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: center;
+
+            Text {
+                width: 26px;
+                text: root.has-limits ? (Math.round(item.primary-ratio * 100) + "%") : "—";
+                color: root.has-limits ? Palette.fg : Palette.muted;
+                font-family: "Consolas";
+                font-size: 9.5px;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                width: 26px;
+                text: (root.has-limits && item.has-secondary) ? (Math.round(item.secondary-ratio * 100) + "%") : "—";
+                color: (root.has-limits && item.has-secondary) ? Palette.fg : Palette.muted;
+                font-family: "Consolas";
+                font-size: 9.5px;
+                horizontal-alignment: center;
             }
         }
     }
@@ -218,8 +183,8 @@ export component TaskbarMonitorWindow inherits Window {
     in-out property <bool> is-polling: false;
     in-out property <string> status-text: "Ready";
 
-    width: 410px;
-    height: min(230px, max(78px, 38px + board-rows.length * 36px));
+    width: min(440px, max(220px, 20px + board-rows.length * 102px));
+    height: 152px;
 
     callback refresh-all();
     callback open-dashboard();
@@ -237,7 +202,7 @@ export component TaskbarMonitorWindow inherits Window {
         Rectangle {
             width: parent.width;
             height: parent.height;
-            border-radius: 10px;
+            border-radius: 14px;
             background: Palette.bg;
             border-width: 1px;
             border-color: Palette.border-strong;
@@ -246,27 +211,27 @@ export component TaskbarMonitorWindow inherits Window {
                 padding: 6px;
                 spacing: 4px;
 
-                // Compact header bar (26px)
+                // Compact header bar (22px)
                 HorizontalLayout {
-                    height: 26px;
+                    height: 22px;
                     padding-left: 4px;
                     padding-right: 2px;
-                    spacing: 6px;
+                    spacing: 5px;
 
                     Rectangle {
-                        width: 16px;
+                        width: 15px;
                         height: parent.height;
                         AppLogo {
                             x: 0px;
                             y: (parent.height - self.height) / 2;
-                            size: 16px;
+                            size: 15px;
                         }
                     }
 
                     Text {
-                        text: "LLM Usage · 5h / Weekly";
+                        text: "5hr / Wk";
                         color: Palette.fg;
-                        font-size: 11.5px;
+                        font-size: 11px;
                         font-weight: 650;
                         vertical-alignment: center;
                     }
@@ -296,10 +261,10 @@ export component TaskbarMonitorWindow inherits Window {
                     }
                 }
 
-                // Compact provider rows
+                // Side-by-side 5hr/Wk capsules
                 if root.board-rows.length == 0 : Rectangle {
-                    height: 32px;
-                    border-radius: 6px;
+                    vertical-stretch: 1;
+                    border-radius: 10px;
                     background: Palette.surface-alt;
                     border-width: 1px;
                     border-color: Palette.border;
@@ -314,10 +279,11 @@ export component TaskbarMonitorWindow inherits Window {
 
                 if root.board-rows.length > 0 : ScrollView {
                     vertical-stretch: 1;
-                    VerticalLayout {
-                        spacing: 4px;
-                        for row in root.board-rows : TaskbarProviderRow {
+                    HorizontalLayout {
+                        spacing: 6px;
+                        for row[idx] in root.board-rows : TaskbarProviderCapsule {
                             item: row;
+                            index: idx;
                         }
                     }
                 }

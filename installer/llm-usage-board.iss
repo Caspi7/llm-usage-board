@@ -1,8 +1,8 @@
 ; Inno Setup script for Live LLM Usage Desktop Board
-; Synchronized version with Cargo.toml (1.4.1)
+; Synchronized version with Cargo.toml (1.4.2)
 
 #define MyAppName "LLM Usage Board"
-#define MyAppVersion "1.4.1"
+#define MyAppVersion "1.4.2"
 #define MyAppPublisher "Caspar"
 #define MyAppURL "https://github.com/Caspi7/llm-usage-board"
 #define MyAppExeName "llm-usage-board.exe"

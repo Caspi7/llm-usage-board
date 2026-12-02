@@ -458,6 +458,16 @@ impl TrayController {
             .map_err(|err| UiError::TrayError(err.to_string()))
     }
 
+    /// Updates the system tray icon to render live vertical 5hr / Wk gauge bars.
+    pub fn set_usage_icon(&self, rows: &[UiBoardRow]) -> Result<(), UiError> {
+        let rgba = generate_tray_bars_icon_rgba(rows, 32);
+        let icon = Icon::from_rgba(rgba, 32, 32)
+            .map_err(|err| UiError::TrayError(err.to_string()))?;
+        self.tray_icon
+            .set_icon(Some(icon))
+            .map_err(|err| UiError::TrayError(err.to_string()))
+    }
+
     /// Drains pending tray icon and context menu events without blocking the UI thread.
     pub fn poll_events(&self) -> Vec<TrayCommand> {
         let mut commands = Vec::new();
@@ -604,6 +614,97 @@ fn inside_rounded_box(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) 
 fn build_tray_app_icon(size: u32) -> Result<Icon, UiError> {
     let rgba = generate_app_icon_rgba(size);
     Icon::from_rgba(rgba, size, size).map_err(|err| UiError::TrayError(err.to_string()))
+}
+
+/// Generates a 32x32 RGBA system tray icon showing vertical 5hr / Wk pill bars matching the sketch.
+pub fn generate_tray_bars_icon_rgba(rows: &[UiBoardRow], size: u32) -> Vec<u8> {
+    let live: Vec<&UiBoardRow> = rows
+        .iter()
+        .filter(|r| r.primary_label != "Status")
+        .take(2)
+        .collect();
+    if live.is_empty() {
+        return generate_app_icon_rgba(size);
+    }
+
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let s = size as f32;
+    let margin = (s * 0.04).max(1.0);
+    let corner_r = s * 0.22;
+
+    // Pair 1: green + lime; Pair 2: blue + light-blue
+    let (bars, colors): (Vec<f32>, Vec<[u8; 4]>) = if live.len() >= 2 {
+        (
+            vec![
+                live[0].primary_ratio.clamp(0.0, 1.0),
+                if live[0].has_secondary { live[0].secondary_ratio.clamp(0.0, 1.0) } else { live[0].primary_ratio.clamp(0.0, 1.0) },
+                live[1].primary_ratio.clamp(0.0, 1.0),
+                if live[1].has_secondary { live[1].secondary_ratio.clamp(0.0, 1.0) } else { live[1].primary_ratio.clamp(0.0, 1.0) },
+            ],
+            vec![
+                [0x16, 0xA3, 0x4A, 0xFF],
+                [0x84, 0xCC, 0x16, 0xFF],
+                [0x02, 0x84, 0xC7, 0xFF],
+                [0x38, 0xBD, 0xF8, 0xFF],
+            ],
+        )
+    } else {
+        (
+            vec![
+                live[0].primary_ratio.clamp(0.0, 1.0),
+                if live[0].has_secondary { live[0].secondary_ratio.clamp(0.0, 1.0) } else { live[0].primary_ratio.clamp(0.0, 1.0) },
+            ],
+            vec![
+                [0x16, 0xA3, 0x4A, 0xFF],
+                [0x84, 0xCC, 0x16, 0xFF],
+            ],
+        )
+    };
+
+    let count = bars.len() as f32;
+    let inner_left = s * 0.14;
+    let inner_right = s * 0.86;
+    let gap = if bars.len() == 4 { s * 0.05 } else { s * 0.10 };
+    let bar_w = ((inner_right - inner_left) - gap * (count - 1.0)) / count;
+    let top_y = s * 0.16;
+    let bot_y = s * 0.84;
+    let bar_h = bot_y - top_y;
+    let bar_r = (bar_w * 0.35).max(1.5);
+
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let idx = ((y * size + x) * 4) as usize;
+
+            if !inside_rounded_box(fx, fy, margin, margin, s - margin * 2.0, s - margin * 2.0, corner_r) {
+                continue;
+            }
+            // Dark slate background + subtle cyan/sky border
+            let in_inner = inside_rounded_box(fx, fy, margin + 1.2, margin + 1.2, s - (margin + 1.2) * 2.0, s - (margin + 1.2) * 2.0, (corner_r - 1.0).max(1.0));
+            let mut pixel = if in_inner {
+                [0x0F, 0x17, 0x2A, 0xFF]
+            } else {
+                [0x38, 0xBD, 0xF8, 0xFF]
+            };
+
+            for (i, &ratio) in bars.iter().enumerate() {
+                let bx = inner_left + (i as f32) * (bar_w + gap);
+                if inside_rounded_box(fx, fy, bx, top_y, bar_w, bar_h, bar_r) {
+                    let fill_top = bot_y - bar_h * ratio;
+                    pixel = if fy >= fill_top {
+                        colors[i]
+                    } else {
+                        [0x33, 0x41, 0x55, 0xFF]
+                    };
+                    break;
+                }
+            }
+
+            rgba[idx..idx + 4].copy_from_slice(&pixel);
+        }
+    }
+    rgba
 }
 
 // =============================================================================

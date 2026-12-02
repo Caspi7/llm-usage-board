@@ -514,6 +514,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     widget.show()?;
     pin_and_position_widget(&state);
+    toggle_taskbar_monitor(&state);
 
     Timer::single_shot(Duration::from_millis(50), || {
         with_app_state(pin_and_position_widget);
@@ -2309,6 +2310,7 @@ fn sync_board_rows(state: &mut AppState) {
 
     if let Some(tray) = &state.tray {
         let _ = tray.set_tooltip(&format_tray_tooltip(&rows));
+        let _ = tray.set_usage_icon(&rows);
     }
 
     if let Some(win) = state.app.upgrade() {
