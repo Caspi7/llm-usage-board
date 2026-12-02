@@ -2056,6 +2056,7 @@ fn complete_update_handoff(
             match handoff_result {
                 Ok(()) => {
                     request_quit(state_rc);
+                    std::process::exit(0);
                 }
                 Err(err) => {
                     let mut st = state_rc.borrow_mut();
