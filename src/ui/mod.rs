@@ -3,6 +3,8 @@
 #[cfg(windows)]
 pub mod desktop;
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt;
 
 use chrono::{DateTime, Utc};
@@ -390,9 +392,14 @@ pub enum TrayCommand {
     Exit,
 }
 
-/// System tray controller owning the `tray-icon` handle and context menu item IDs.
+const TRAY_ICON_SIZE: u32 = 32;
+
+/// System tray controller owning the live provider icons and their shared context menu.
 pub struct TrayController {
-    tray_icon: TrayIcon,
+    // None is the default app icon, shown only when there are no provider rows.
+    icons: RefCell<HashMap<Option<ProviderId>, TrayIcon>>,
+    menu: Menu,
+    default_tooltip: String,
     monitor_id: MenuId,
     show_id: MenuId,
     dashboard_id: MenuId,
@@ -432,17 +439,12 @@ impl TrayController {
         ])
         .map_err(|err| UiError::TrayError(err.to_string()))?;
 
-        let icon = build_tray_app_icon(32)?;
-        let tray_icon = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .with_tooltip(tooltip)
-            .with_icon(icon)
-            .build()
-            .map_err(|err| UiError::TrayError(err.to_string()))?;
+        let icon = build_tray_icon(&menu, build_tray_app_icon(TRAY_ICON_SIZE)?, tooltip)?;
 
         Ok(Self {
-            tray_icon,
+            icons: RefCell::new(HashMap::from([(None, icon)])),
+            menu,
+            default_tooltip: tooltip.into(),
             monitor_id,
             show_id,
             dashboard_id,
@@ -452,20 +454,79 @@ impl TrayController {
         })
     }
 
+    /// Updates the default app icon's tooltip while it is visible.
     pub fn set_tooltip(&self, tooltip: &str) -> Result<(), UiError> {
-        self.tray_icon
-            .set_tooltip(Some(tooltip))
-            .map_err(|err| UiError::TrayError(err.to_string()))
+        if let Some(icon) = self.icons.borrow().get(&None) {
+            icon.set_tooltip(Some(tooltip))
+                .map_err(|err| UiError::TrayError(err.to_string()))?;
+        }
+        Ok(())
     }
 
-    /// Updates the system tray icon to render live vertical 5hr / Wk gauge bars.
+    /// Synchronizes the live tray icons with the supplied provider rows.
+    pub fn sync_provider_icons(&mut self, rows: &[UiBoardRow]) -> Result<(), UiError> {
+        Self::sync_icons(
+            self.icons.get_mut(),
+            &self.menu,
+            &self.default_tooltip,
+            rows,
+        )
+    }
+
+    /// Synchronizes icons for callers that hold a shared reference to the controller.
     pub fn set_usage_icon(&self, rows: &[UiBoardRow]) -> Result<(), UiError> {
-        let rgba = generate_tray_bars_icon_rgba(rows, 32);
-        let icon = Icon::from_rgba(rgba, 32, 32)
-            .map_err(|err| UiError::TrayError(err.to_string()))?;
-        self.tray_icon
-            .set_icon(Some(icon))
-            .map_err(|err| UiError::TrayError(err.to_string()))
+        Self::sync_icons(
+            &mut self.icons.borrow_mut(),
+            &self.menu,
+            &self.default_tooltip,
+            rows,
+        )
+    }
+
+    fn sync_icons(
+        icons: &mut HashMap<Option<ProviderId>, TrayIcon>,
+        menu: &Menu,
+        default_tooltip: &str,
+        rows: &[UiBoardRow],
+    ) -> Result<(), UiError> {
+        if rows.is_empty() {
+            if let Entry::Vacant(entry) = icons.entry(None) {
+                entry.insert(build_tray_icon(
+                    menu,
+                    build_tray_app_icon(TRAY_ICON_SIZE)?,
+                    default_tooltip,
+                )?);
+            }
+            icons.retain(|provider, _| provider.is_none());
+            return Ok(());
+        }
+
+        // Keep existing icons registered until all new icons have been created.
+        let mut active_providers = HashSet::new();
+        let mut new_icons = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let provider = Some(row.provider_id);
+            if !active_providers.insert(provider) {
+                continue;
+            }
+            let rgba = generate_single_provider_tray_icon_rgba(row, index, TRAY_ICON_SIZE);
+            let icon = Icon::from_rgba(rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE)
+                .map_err(|err| UiError::TrayError(err.to_string()))?;
+            let tooltip = format_provider_tray_tooltip(row);
+            if let Some(tray_icon) = icons.get(&provider) {
+                tray_icon
+                    .set_icon(Some(icon))
+                    .map_err(|err| UiError::TrayError(err.to_string()))?;
+                tray_icon
+                    .set_tooltip(Some(&tooltip))
+                    .map_err(|err| UiError::TrayError(err.to_string()))?;
+            } else {
+                new_icons.push((provider, build_tray_icon(menu, icon, &tooltip)?));
+            }
+        }
+        icons.extend(new_icons);
+        icons.retain(|provider, _| active_providers.contains(provider));
+        Ok(())
     }
 
     /// Drains pending tray icon and context menu events without blocking the UI thread.
@@ -477,12 +538,6 @@ impl TrayController {
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
-                    ..
-                } => {
-                    commands.push(TrayCommand::ToggleTaskbarMonitor);
-                }
-                TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
                     ..
                 } => {
                     commands.push(TrayCommand::OpenDashboard);
@@ -509,6 +564,35 @@ impl TrayController {
 
         commands
     }
+}
+
+fn build_tray_icon(menu: &Menu, icon: Icon, tooltip: &str) -> Result<TrayIcon, UiError> {
+    TrayIconBuilder::new()
+        .with_menu(Box::new(menu.clone()))
+        .with_menu_on_left_click(false)
+        .with_tooltip(tooltip)
+        .with_icon(icon)
+        .build()
+        .map_err(|err| UiError::TrayError(err.to_string()))
+}
+
+fn format_provider_tray_tooltip(row: &UiBoardRow) -> String {
+    if row.primary_label == "Status" {
+        return format!("{} {}", row.provider, row.status_text);
+    }
+
+    let primary_label = match row.primary_label.as_str() {
+        "5h" => "5hr",
+        "Weekly" => "Wk",
+        label => label,
+    };
+    let primary_percent = row.primary_ratio * 100.0;
+    let mut tooltip = format!("{} {primary_label} {primary_percent:.0}%", row.provider);
+    if row.has_secondary {
+        let secondary_percent = row.secondary_ratio * 100.0;
+        tooltip.push_str(&format!(" Wk {secondary_percent:.0}%"));
+    }
+    tooltip
 }
 
 /// Formats a concise Windows system-tray tooltip summarizing 5h / Weekly usage across active providers.
@@ -614,6 +698,64 @@ fn inside_rounded_box(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) 
 fn build_tray_app_icon(size: u32) -> Result<Icon, UiError> {
     let rgba = generate_app_icon_rgba(size);
     Icon::from_rgba(rgba, size, size).map_err(|err| UiError::TrayError(err.to_string()))
+}
+
+/// Draws a rounded capsule with vertical 5hr and weekly gauges for one provider.
+pub fn generate_single_provider_tray_icon_rgba(
+    row: &UiBoardRow,
+    index: usize,
+    size: u32,
+) -> Vec<u8> {
+    let size = size as usize;
+    let mut rgba = vec![0; size * size * 4];
+    let colors = if index.is_multiple_of(2) {
+        [[0x16, 0xA3, 0x4A, 0xFF], [0x84, 0xCC, 0x16, 0xFF]]
+    } else {
+        [[0x02, 0x84, 0xC7, 0xFF], [0x38, 0xBD, 0xF8, 0xFF]]
+    };
+    let ratios = if row.primary_label == "Status" {
+        [0.0, 0.0]
+    } else {
+        [
+            row.primary_ratio.clamp(0.0, 1.0),
+            if row.has_secondary {
+                row.secondary_ratio.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        ]
+    };
+
+    // Use a 32-unit drawing area so the capsule and pills scale with the output.
+    let scale = TRAY_ICON_SIZE as f32 / size.max(1) as f32;
+    let gauge_top = 6.0;
+    let gauge_height = 20.0;
+    for (offset, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+        let x = ((offset % size) as f32 + 0.5) * scale;
+        let y = ((offset / size) as f32 + 0.5) * scale;
+        if !inside_rounded_box(x, y, 3.0, 1.0, 26.0, 30.0, 13.0) {
+            continue;
+        }
+
+        let mut color = if inside_rounded_box(x, y, 4.0, 2.0, 24.0, 28.0, 12.0) {
+            [0x0F, 0x17, 0x2A, 0xFF]
+        } else {
+            [0x64, 0x74, 0x8B, 0xFF]
+        };
+        for (gauge, left) in [8.0, 17.0].into_iter().enumerate() {
+            if inside_rounded_box(x, y, left, gauge_top, 7.0, gauge_height, 3.5) {
+                let fill = ratios[gauge];
+                color = if fill > 0.0 && y >= gauge_top + gauge_height * (1.0 - fill) {
+                    colors[gauge]
+                } else {
+                    [0x33, 0x41, 0x55, 0xFF]
+                };
+                break;
+            }
+        }
+        pixel.copy_from_slice(&color);
+    }
+    rgba
 }
 
 /// Generates a 32x32 RGBA system tray icon showing vertical 5hr / Wk pill bars matching the sketch.
@@ -1360,6 +1502,76 @@ pub fn sort_board_rows(rows: &mut [UiBoardRow], column: UiSortColumn, ascending:
 mod tests {
     use super::*;
 
+    fn tray_usage_row() -> UiBoardRow {
+        let mut snapshot = UsageSnapshot::new(ProviderId::CodexLocal, UsageStatus::Online);
+        for (name, remaining) in [("5h Limit", 50.0), ("Weekly Limit", 100.0)] {
+            let mut limit = crate::core::RateLimitInfo::new(name, "%");
+            limit.limit = Some(100.0);
+            limit.remaining = Some(remaining);
+            snapshot.limits.push(limit);
+        }
+        UiBoardRow::from_snapshot(&snapshot, None, vec![], Utc::now()).unwrap()
+    }
+
+    fn tray_pixel(rgba: &[u8], x: usize, y: usize) -> [u8; 4] {
+        let offset = (y * 32 + x) * 4;
+        rgba[offset..offset + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn provider_tray_icon_has_transparent_corners_and_scales() {
+        let row = tray_usage_row();
+        let rgba = generate_single_provider_tray_icon_rgba(&row, 0, 32);
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        assert_eq!(tray_pixel(&rgba, 0, 0), [0; 4]);
+        assert_eq!(tray_pixel(&rgba, 3, 1), [0; 4]);
+        assert_eq!(tray_pixel(&rgba, 16, 1)[3], 0xFF);
+        assert_eq!(
+            generate_single_provider_tray_icon_rgba(&row, 0, 16).len(),
+            16 * 16 * 4
+        );
+        assert!(generate_single_provider_tray_icon_rgba(&row, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn provider_tray_icon_fills_each_gauge_from_bottom_with_alternating_palettes() {
+        let row = tray_usage_row();
+        let even = generate_single_provider_tray_icon_rgba(&row, 0, 32);
+        let odd = generate_single_provider_tray_icon_rgba(&row, 1, 32);
+        for (rgba, primary, weekly) in [
+            (even, [0x16, 0xA3, 0x4A, 0xFF], [0x84, 0xCC, 0x16, 0xFF]),
+            (odd, [0x02, 0x84, 0xC7, 0xFF], [0x38, 0xBD, 0xF8, 0xFF]),
+        ] {
+            assert_eq!(tray_pixel(&rgba, 11, 15), [0x33, 0x41, 0x55, 0xFF]);
+            assert_eq!(tray_pixel(&rgba, 11, 16), primary);
+            assert_eq!(tray_pixel(&rgba, 11, 24), primary);
+            assert_eq!(tray_pixel(&rgba, 20, 7), weekly);
+            assert_eq!(tray_pixel(&rgba, 20, 24), weekly);
+        }
+    }
+
+    #[test]
+    fn provider_tray_icon_leaves_unavailable_gauges_empty() {
+        let mut row = tray_usage_row();
+        row.has_secondary = false;
+        let rgba = generate_single_provider_tray_icon_rgba(&row, 0, 32);
+        let empty = [0x33, 0x41, 0x55, 0xFF];
+        assert_eq!(tray_pixel(&rgba, 11, 24), [0x16, 0xA3, 0x4A, 0xFF]);
+        assert_eq!(tray_pixel(&rgba, 20, 24), empty);
+
+        row.primary_label = "Status".into();
+        row.primary_ratio = 1.0;
+        row.has_secondary = true;
+        let even = generate_single_provider_tray_icon_rgba(&row, 0, 32);
+        let odd = generate_single_provider_tray_icon_rgba(&row, 1, 32);
+        assert_eq!(even, odd);
+        for x in [11, 20] {
+            for y in [7, 24] {
+                assert_eq!(tray_pixel(&even, x, y), empty);
+            }
+        }
+    }
+
     #[test]
     fn theme_mode_roundtrip_and_dwm_colors() {
         assert_eq!(UiThemeMode::from_str_lossy("dark-blue"), UiThemeMode::DarkBlue);
@@ -1459,5 +1671,7 @@ mod tests {
         assert!(tip.contains("Codex: 5h 100% · W 49%"));
         assert!(tip.contains("Antigravity: Detected"));
         assert!(tip.chars().count() <= 120);
+        assert_eq!(format_provider_tray_tooltip(&rows[0]), "Codex 5hr 100% Wk 49%");
+        assert_eq!(format_provider_tray_tooltip(&rows[1]), "Antigravity Detected");
     }
 }

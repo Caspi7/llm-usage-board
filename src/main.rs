@@ -24,7 +24,7 @@ use storage::{AppSettings, Storage, WindowPosition, WindowSize};
 use ui::{
     CLOUD_PROVIDERS_ORDERED, LOCAL_PROVIDERS_ORDERED, TrayCommand, TrayController, UiBoardRow,
     UiCloudKeyConfig, UiHistorySeries, UiLocalCliConfig, UiSidebarProvider, UiSortColumn,
-    UiThemeMode, UiTone, format_tray_tooltip,
+    UiThemeMode, UiTone,
 };
 use updater::{DownloadProgress, GitHubUpdater, Release};
 
@@ -514,7 +514,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     widget.show()?;
     pin_and_position_widget(&state);
-    toggle_taskbar_monitor(&state);
 
     Timer::single_shot(Duration::from_millis(50), || {
         with_app_state(pin_and_position_widget);
@@ -2308,9 +2307,8 @@ fn sync_board_rows(state: &mut AppState) {
     let slint_rows: Vec<UsageBoardRow> = rows.iter().map(to_slint_board_row).collect();
     sync_vec_model(&state.models.board_rows, slint_rows);
 
-    if let Some(tray) = &state.tray {
-        let _ = tray.set_tooltip(&format_tray_tooltip(&rows));
-        let _ = tray.set_usage_icon(&rows);
+    if let Some(tray) = state.tray.as_mut() {
+        let _ = tray.sync_provider_icons(&rows);
     }
 
     if let Some(win) = state.app.upgrade() {

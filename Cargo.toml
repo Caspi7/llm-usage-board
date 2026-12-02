@@ -1,6 +1,6 @@
 [package]
 name = "llm-usage-board"
-version = "1.4.2"
+version = "1.4.3"
 edition = "2024"
 description = "Live LLM Usage Desktop Board - Windows 11 Fluent desktop widget"
 license-file = "LICENSE"
