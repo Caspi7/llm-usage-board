@@ -726,24 +726,24 @@ pub fn generate_single_provider_tray_icon_rgba(
         ]
     };
 
-    // Use a 32-unit drawing area so the capsule and pills scale with the output.
+    // Use a full-bleed 32-unit drawing area so the capsule and bars are as large as Windows allows.
     let scale = TRAY_ICON_SIZE as f32 / size.max(1) as f32;
-    let gauge_top = 6.0;
-    let gauge_height = 20.0;
+    let gauge_top = 3.0;
+    let gauge_height = 26.0;
     for (offset, pixel) in rgba.chunks_exact_mut(4).enumerate() {
         let x = ((offset % size) as f32 + 0.5) * scale;
         let y = ((offset / size) as f32 + 0.5) * scale;
-        if !inside_rounded_box(x, y, 3.0, 1.0, 26.0, 30.0, 13.0) {
+        if !inside_rounded_box(x, y, 0.5, 0.5, 31.0, 31.0, 6.5) {
             continue;
         }
 
-        let mut color = if inside_rounded_box(x, y, 4.0, 2.0, 24.0, 28.0, 12.0) {
+        let mut color = if inside_rounded_box(x, y, 1.5, 1.5, 29.0, 29.0, 5.5) {
             [0x0F, 0x17, 0x2A, 0xFF]
         } else {
             [0x64, 0x74, 0x8B, 0xFF]
         };
-        for (gauge, left) in [8.0, 17.0].into_iter().enumerate() {
-            if inside_rounded_box(x, y, left, gauge_top, 7.0, gauge_height, 3.5) {
+        for (gauge, left) in [4.0, 17.0].into_iter().enumerate() {
+            if inside_rounded_box(x, y, left, gauge_top, 11.0, gauge_height, 4.5) {
                 let fill = ratios[gauge];
                 color = if fill > 0.0 && y >= gauge_top + gauge_height * (1.0 - fill) {
                     colors[gauge]
@@ -1524,7 +1524,7 @@ mod tests {
         let rgba = generate_single_provider_tray_icon_rgba(&row, 0, 32);
         assert_eq!(rgba.len(), 32 * 32 * 4);
         assert_eq!(tray_pixel(&rgba, 0, 0), [0; 4]);
-        assert_eq!(tray_pixel(&rgba, 3, 1), [0; 4]);
+        assert_eq!(tray_pixel(&rgba, 1, 1), [0; 4]);
         assert_eq!(tray_pixel(&rgba, 16, 1)[3], 0xFF);
         assert_eq!(
             generate_single_provider_tray_icon_rgba(&row, 0, 16).len(),
@@ -1542,11 +1542,11 @@ mod tests {
             (even, [0x16, 0xA3, 0x4A, 0xFF], [0x84, 0xCC, 0x16, 0xFF]),
             (odd, [0x02, 0x84, 0xC7, 0xFF], [0x38, 0xBD, 0xF8, 0xFF]),
         ] {
-            assert_eq!(tray_pixel(&rgba, 11, 15), [0x33, 0x41, 0x55, 0xFF]);
-            assert_eq!(tray_pixel(&rgba, 11, 16), primary);
-            assert_eq!(tray_pixel(&rgba, 11, 24), primary);
-            assert_eq!(tray_pixel(&rgba, 20, 7), weekly);
-            assert_eq!(tray_pixel(&rgba, 20, 24), weekly);
+            assert_eq!(tray_pixel(&rgba, 9, 15), [0x33, 0x41, 0x55, 0xFF]);
+            assert_eq!(tray_pixel(&rgba, 9, 16), primary);
+            assert_eq!(tray_pixel(&rgba, 9, 26), primary);
+            assert_eq!(tray_pixel(&rgba, 22, 5), weekly);
+            assert_eq!(tray_pixel(&rgba, 22, 26), weekly);
         }
     }
 
@@ -1556,8 +1556,8 @@ mod tests {
         row.has_secondary = false;
         let rgba = generate_single_provider_tray_icon_rgba(&row, 0, 32);
         let empty = [0x33, 0x41, 0x55, 0xFF];
-        assert_eq!(tray_pixel(&rgba, 11, 24), [0x16, 0xA3, 0x4A, 0xFF]);
-        assert_eq!(tray_pixel(&rgba, 20, 24), empty);
+        assert_eq!(tray_pixel(&rgba, 9, 26), [0x16, 0xA3, 0x4A, 0xFF]);
+        assert_eq!(tray_pixel(&rgba, 22, 26), empty);
 
         row.primary_label = "Status".into();
         row.primary_ratio = 1.0;
@@ -1565,8 +1565,8 @@ mod tests {
         let even = generate_single_provider_tray_icon_rgba(&row, 0, 32);
         let odd = generate_single_provider_tray_icon_rgba(&row, 1, 32);
         assert_eq!(even, odd);
-        for x in [11, 20] {
-            for y in [7, 24] {
+        for x in [9, 22] {
+            for y in [5, 26] {
                 assert_eq!(tray_pixel(&even, x, y), empty);
             }
         }
